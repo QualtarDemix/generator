@@ -33,15 +33,14 @@ public class OrchestratorMain {
     record PlatformConfig(int dailyMax, int perRunMax) {}
 
     static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
-        "youtube-short",   new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
-        "youtube-video",   new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
-        "instagram-reel",  new PlatformConfig(3,  2),  // short-form reels
-        "instagram-video", new PlatformConfig(2,  1),  // regular feed video
-        "facebook-reel",   new PlatformConfig(3,  2),  // short-form reels
-        "facebook-video",  new PlatformConfig(2,  1),  // regular video post
-        "dailymotion",     new PlatformConfig(12, 4),
-        "bluesky",         new PlatformConfig(25, 7),
-        "mastodon",        new PlatformConfig(15, 5)
+        "youtube-short",  new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
+        "youtube-video",  new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
+        "instagram-reel", new PlatformConfig(3,  2),  // reels only — no long-form via Graph API
+        "facebook-reel",  new PlatformConfig(3,  2),  // short-form reels
+        "facebook-video", new PlatformConfig(2,  1),  // regular video post
+        "dailymotion",    new PlatformConfig(12, 4),
+        "bluesky",        new PlatformConfig(25, 7),
+        "mastodon",       new PlatformConfig(15, 5)
     );
 
     @FunctionalInterface
@@ -79,12 +78,11 @@ public class OrchestratorMain {
         SimpleTracker            tracker   = new SimpleTracker(Path.of(AppConfig.UPLOAD_LOG), mapper);
 
         Map<String, UploadFn> uploaders = new LinkedHashMap<>();
-        uploaders.put("youtube-short",   (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
-        uploaders.put("youtube-video",   (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
-        uploaders.put("instagram-reel",  (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
-        uploaders.put("instagram-video", (p, t, d, h) -> instagram.uploadVideo(p, t, d, h));
-        uploaders.put("facebook-reel",   (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
-        uploaders.put("facebook-video",  (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
+        uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+        uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+        uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
+        uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
+        uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
         uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
         uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d));
         uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d));

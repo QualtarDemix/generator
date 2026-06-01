@@ -24,7 +24,7 @@ public class DashboardMain {
     // Must match OrchestratorMain.PLATFORM_LIMITS
     private static final Map<String, Integer> DAILY_LIMITS = Map.of(
         "youtube-short", 3, "youtube-video", 2,
-        "instagram-reel", 3, "instagram-video", 2,
+        "instagram-reel", 3,
         "facebook-reel", 3, "facebook-video", 2,
         "dailymotion", 12, "bluesky", 25, "mastodon", 15
     );
@@ -71,14 +71,15 @@ public class DashboardMain {
             String weekAgo = java.time.LocalDate.now().minusDays(7).toString();
             if (Files.exists(logPath)) {
                 JsonNode log = m.readTree(logPath.toFile());
-                // today counts per platform
+                // today counts per platform (daily tracker is authoritative)
                 log.path("daily").path(today).fields().forEachRemaining(e -> todayCounts.put(e.getKey(), e.getValue().asInt(0)));
-                // totals from uploads section
+                // totalToday = sum of daily tracker (handles old/new platform name variants)
+                for (JsonNode v : todayCounts) totalToday += v.asInt(0);
+                // all-time and week totals from upload records
                 for (JsonNode uploads : log.path("uploads")) {
                     for (JsonNode item : uploads) {
                         totalAll++;
                         String at = item.isObject() ? item.path("uploadedAt").asText("") : "";
-                        if (at.startsWith(today)) totalToday++;
                         if (!at.isEmpty() && at.substring(0,10).compareTo(weekAgo) >= 0) totalWeek++;
                     }
                 }
@@ -456,7 +457,7 @@ span.dim{color:#484f58}
 </div>
 
 <script>
-const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'instagram-video':{bg:'#c13b7a18',text:'#f0a8c8',dot:'#c13b7a',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
+const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
 function pc(p){return PC[p.toLowerCase()]||{bg:'#8b949e20',text:'#c9d1d9',dot:'#8b949e',domain:''};}
 function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';return`<img src="https://www.google.com/s2/favicons?domain=${c.domain}&sz=16" width="13" height="13" style="border-radius:2px;vertical-align:middle;margin-right:4px;position:relative;top:-1px" onerror="this.style.display='none'">`;}
 let D={uploads:[],downloads:[],failures:[],stats:{}};
@@ -541,7 +542,7 @@ function updateProgress(){
   const fails=D.stats.todayFailCounts||{};
 
   const shortPlats=['youtube-short','instagram-reel','facebook-reel'];
-  const vidPlats=['youtube-video','instagram-video','facebook-video','dailymotion','bluesky','mastodon'];
+  const vidPlats=['youtube-video','facebook-video','dailymotion','bluesky','mastodon'];
 
   function platCard(p){
     const lim=limits[p]||1;
@@ -551,14 +552,14 @@ function updateProgress(){
     const failPct=Math.min(100-okPct,Math.round(bad/lim*100));
     const c=pc(p);
     const full=ok>=lim;
-    const warn=!full&&okPct>=70;
-    const cardStyle=full?'border-color:#f8514966;opacity:.75':bad>0?'border-color:#f8514933':warn?'border-color:#e3b34133':'';
+    const cardStyle=bad>0&&!full?'border-color:#f8514933':full?'border-color:#388bfd44':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
-    const labelColor=bad>0?'#f85149':full?'#e3b341':'#8b949e';
-    const cappedTag=full?`<span style="font-size:9px;color:#f85149;background:#f8514920;padding:1px 5px;border-radius:3px;margin-left:5px;font-weight:700;letter-spacing:.05em">CAPPED</span>`:'';
+    const labelColor=bad>0&&!full?'#f85149':full?'#388bfd':'#8b949e';
+    const barOkColor=full?'#388bfd':'#3fb950';
+    const cappedTag=full?`<span style="font-size:9px;color:#388bfd;background:#388bfd18;padding:1px 5px;border-radius:3px;margin-left:5px;font-weight:700;letter-spacing:.05em">DONE</span>`:'';
     return`<div class="plat-progress" style="${cardStyle}">
   <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a>${cappedTag}</span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
-  <div class="bar-bg"><div class="bar-ok" style="width:${okPct}%"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
+  <div class="bar-bg"><div style="height:100%;width:${okPct}%;background:${barOkColor};transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
 </div>`;
   }
 
