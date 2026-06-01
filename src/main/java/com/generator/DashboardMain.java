@@ -33,6 +33,7 @@ public class DashboardMain {
         HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
         server.createContext("/",             ex -> { if (!ex.getRequestURI().getPath().equals("/")) { ex.sendResponseHeaders(404,-1); return; } serve(ex, "text/html; charset=utf-8", dashboardHtml().getBytes(StandardCharsets.UTF_8)); });
         server.createContext("/api/uploads",  ex -> serve(ex, "application/json", uploadsJson().getBytes(StandardCharsets.UTF_8)));
+        server.createContext("/api/history",  ex -> serve(ex, "application/json", historyJson().getBytes(StandardCharsets.UTF_8)));
         server.createContext("/api/downloads",ex -> serve(ex, "application/json", downloadsJson().getBytes(StandardCharsets.UTF_8)));
         server.createContext("/api/failures", ex -> serve(ex, "application/json", failuresJson().getBytes(StandardCharsets.UTF_8)));
         server.createContext("/api/stats",    ex -> serve(ex, "application/json", statsJson().getBytes(StandardCharsets.UTF_8)));
@@ -167,6 +168,56 @@ public class DashboardMain {
                 ArrayNode arr = m.createArrayNode(); list.forEach(arr::add); g.set("uploads", arr);
                 result.add(g);
             });
+            return m.writeValueAsString(result);
+        } catch (Exception e) { return "[]"; }
+    }
+
+    // ── /api/history ──────────────────────────────────────────────────────────
+    private static String historyJson() {
+        try {
+            Path p = Path.of(LOG_FILE);
+            if (!Files.exists(p)) return "[]";
+            ObjectMapper m = new ObjectMapper();
+            JsonNode log = m.readTree(p.toFile());
+            // Build per-video rows
+            Map<String, List<ObjectNode>> byFile = new LinkedHashMap<>();
+            log.path("uploads").fields().forEachRemaining(e -> {
+                List<ObjectNode> list = new ArrayList<>();
+                for (JsonNode item : e.getValue()) {
+                    if (!item.isObject()) continue;
+                    ObjectNode u = m.createObjectNode();
+                    u.put("platform",   item.path("platform").asText());
+                    u.put("uploadedAt", item.path("uploadedAt").asText(""));
+                    u.put("url",        item.path("url").asText(""));
+                    u.put("title",      item.path("title").asText(""));
+                    list.add(u);
+                }
+                if (!list.isEmpty()) byFile.put(e.getKey(), list);
+            });
+            // Sort videos by latest upload descending
+            ArrayNode result = m.createArrayNode();
+            byFile.entrySet().stream()
+                .sorted((a, b) -> {
+                    String latA = a.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
+                    String latB = b.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
+                    return latB.compareTo(latA);
+                })
+                .forEach(e -> {
+                    ObjectNode row = m.createObjectNode();
+                    row.put("videoFile", e.getKey());
+                    String latestAt = e.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
+                    row.put("latestAt", latestAt);
+                    String title = e.getValue().stream().map(n -> n.path("title").asText("")).filter(t -> !t.isEmpty()).findFirst().orElse("");
+                    row.put("title", title);
+                    row.put("uploadCount", e.getValue().size());
+                    // Sort individual uploads latest first
+                    ArrayNode uploads = m.createArrayNode();
+                    e.getValue().stream()
+                        .sorted((a, b) -> b.path("uploadedAt").asText("").compareTo(a.path("uploadedAt").asText("")))
+                        .forEach(uploads::add);
+                    row.set("uploads", uploads);
+                    result.add(row);
+                });
             return m.writeValueAsString(result);
         } catch (Exception e) { return "[]"; }
     }
@@ -407,6 +458,17 @@ span.sep{color:#388bfd}
 span.warn{color:#e3b341}
 span.dim{color:#484f58}
 
+/* History rows */
+.history-row{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px;margin-bottom:8px;transition:border-color .15s}
+.history-row:hover{border-color:#484f58}
+.history-meta{display:flex;align-items:center;gap:8px;margin-bottom:5px}
+.history-fname{font-family:monospace;font-size:10px;color:#484f58;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+.history-ts{font-size:10px;color:#8b949e;margin-left:auto;flex-shrink:0}
+.history-title{font-size:13px;font-weight:600;color:#f0f6fc;margin-bottom:7px;line-height:1.4}
+.history-plats{display:flex;gap:5px;flex-wrap:wrap}
+.plat-upload-badge{font-size:10px;padding:3px 9px;border-radius:10px;font-weight:500;text-decoration:none;display:inline-flex;align-items:center;gap:3px;transition:opacity .15s}
+.plat-upload-badge:hover{opacity:.75}
+
 /* Empty */
 .empty{text-align:center;padding:60px 20px;color:#8b949e}
 .empty h2{font-size:15px;font-weight:600;margin-bottom:6px;color:#c9d1d9}
@@ -465,7 +527,7 @@ span.dim{color:#484f58}
 const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
 function pc(p){return PC[p.toLowerCase()]||{bg:'#8b949e20',text:'#c9d1d9',dot:'#8b949e',domain:''};}
 function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';return`<img src="https://www.google.com/s2/favicons?domain=${c.domain}&sz=16" width="13" height="13" style="border-radius:2px;vertical-align:middle;margin-right:4px;position:relative;top:-1px" onerror="this.style.display='none'">`;}
-let D={uploads:[],downloads:[],failures:[],stats:{}};
+let D={uploads:[],history:[],downloads:[],failures:[],stats:{}};
 let activeTab='today';
 let activeFilter=null;
 
@@ -513,13 +575,14 @@ async function triggerRunNow(){
 }
 
 async function refreshAll(){
-  const[up,dl,fa,st]=await Promise.all([
+  const[up,hi,dl,fa,st]=await Promise.all([
     fetch('/api/uploads').then(r=>r.json()).catch(()=>[]),
+    fetch('/api/history').then(r=>r.json()).catch(()=>[]),
     fetch('/api/downloads').then(r=>r.json()).catch(()=>[]),
     fetch('/api/failures').then(r=>r.json()).catch(()=>[]),
     fetch('/api/stats').then(r=>r.json()).catch(()=>({}))
   ]);
-  D={uploads:up,downloads:dl,failures:fa,stats:st};
+  D={uploads:up,history:hi,downloads:dl,failures:fa,stats:st};
   document.getElementById('ts').textContent='Updated '+new Date().toLocaleTimeString();
   updateStats();
   updateProgress();
@@ -645,35 +708,37 @@ function renderToday(){
 
 // ── HISTORY ──────────────────────────────────────────────────────────────────
 function renderHistory(){
+  const all=D.history;
   const counts={};
-  D.uploads.flatMap(g=>g.uploads).forEach(u=>{counts[u.platform]=(counts[u.platform]||0)+1;});
+  all.forEach(row=>row.uploads.forEach(u=>{counts[u.platform]=(counts[u.platform]||0)+1;}));
+  const totalUploads=all.reduce((n,r)=>n+r.uploadCount,0);
   let s='<div class="stitle">Platform</div>';
-  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderHistory()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${D.uploads.flatMap(g=>g.uploads).length}</span></div>`;
+  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderHistory()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${totalUploads}</span></div>`;
   Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderHistory()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
   document.getElementById('sidebar').innerHTML=s;
 
-  const filtered=D.uploads.map(g=>({...g,uploads:g.uploads.filter(u=>!activeFilter||u.platform===activeFilter)})).filter(g=>g.uploads.length>0);
+  const filtered=activeFilter
+    ?all.map(row=>({...row,uploads:row.uploads.filter(u=>u.platform===activeFilter)})).filter(row=>row.uploads.length>0)
+    :all;
+
   if(!filtered.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No uploads yet</h2></div>';return;}
 
-  document.getElementById('main').innerHTML=filtered.map(group=>{
-    // Platform summary badges for this day
-    const dayPlats={};
-    group.uploads.forEach(u=>{dayPlats[u.platform]=(dayPlats[u.platform]||0)+1;});
-    const platBadges=Object.entries(dayPlats).map(([p,c])=>{const cl=pc(p);return`<span class="day-plat-badge" style="background:${cl.bg};color:${cl.text}">${platIcon(p)}${p} ${c}</span>`;}).join('');
-    const cards=group.uploads.map(u=>{
+  const rows=filtered.map(row=>{
+    const badges=row.uploads.map(u=>{
       const c=pc(u.platform);
-      return`<div class="card">
-  <div class="card-top"><span class="badge" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span><span class="ctime">${fmtTime(u.uploadedAt)}</span></div>
-  ${u.title?`<div class="ctitle">${esc(u.title)}</div>`:''}
-  ${u.description?`<div class="cdesc">${esc(u.description.substring(0,120))}${u.description.length>120?'…':''}</div>`:''}
-  ${u.hashtags?`<div class="ctags">${esc(tags(u.hashtags,6))}</div>`:''}
-  <div class="cfooter"><span class="cfile">${esc(u.videoFile)}</span>${u.url?`<a class="clink" href="${esc(u.url)}" target="_blank">View ↗</a>`:''}</div>
-</div>`}).join('');
-    return`<div class="day-group">
-  <div class="day-hdr"><span class="day-date">${fmtDate(group.date)}</span><span class="day-cnt">${group.uploads.length} upload${group.uploads.length!==1?'s':''}</span><div class="day-plats">${platBadges}</div></div>
-  <div class="grid">${cards}</div>
+      const tip=fmtDateTime(u.uploadedAt);
+      return u.url
+        ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${tip}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
+        :`<span class="plat-upload-badge" title="${tip}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
+    }).join('');
+    return`<div class="history-row">
+  <div class="history-meta"><span class="history-fname">${esc(row.videoFile)}</span><span class="history-ts">${fmtDateTime(row.latestAt)}</span></div>
+  ${row.title?`<div class="history-title">${esc(row.title)}</div>`:''}
+  <div class="history-plats">${badges}</div>
 </div>`;
   }).join('');
+
+  document.getElementById('main').innerHTML=`<div><div class="day-hdr" style="margin-bottom:14px"><span class="day-date">Upload History</span><span class="day-cnt">${filtered.length} video${filtered.length!==1?'s':''}</span></div>${rows}</div>`;
 }
 
 // ── DOWNLOADS ────────────────────────────────────────────────────────────────

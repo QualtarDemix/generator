@@ -220,12 +220,24 @@ public class OrchestratorMain {
             if (!log.has("failures")) log.set("failures", mapper.createObjectNode());
         }
 
+        // Old log entries used "facebook", "instagram", "youtube" before the split.
+        // Treat any of those legacy names as matching the new split variants.
+        private static final Map<String, String> LEGACY = Map.of(
+            "facebook-reel",  "facebook",
+            "facebook-video", "facebook",
+            "instagram-reel", "instagram",
+            "youtube-short",  "youtube",
+            "youtube-video",  "youtube"
+        );
+
         boolean isUploaded(String videoFile, String platform) {
             JsonNode uploads = log.path("uploads").path(videoFile);
             if (!uploads.isArray()) return false;
+            String legacy = LEGACY.get(platform);
             for (JsonNode n : uploads) {
-                if (n.isTextual() && n.asText().equals(platform)) return true;
-                if (n.isObject() && platform.equals(n.path("platform").asText())) return true;
+                String p = n.isTextual() ? n.asText() : n.path("platform").asText();
+                if (p.equals(platform)) return true;
+                if (legacy != null && p.equals(legacy)) return true;
             }
             return false;
         }
