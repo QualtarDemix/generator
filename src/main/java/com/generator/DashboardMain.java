@@ -24,7 +24,8 @@ public class DashboardMain {
     // Must match OrchestratorMain.PLATFORM_LIMITS
     private static final Map<String, Integer> DAILY_LIMITS = Map.of(
         "youtube-short", 3, "youtube-video", 2,
-        "facebook", 5, "instagram", 5,
+        "instagram-reel", 3, "instagram-video", 2,
+        "facebook-reel", 3, "facebook-video", 2,
         "dailymotion", 12, "bluesky", 25, "mastodon", 15
     );
 
@@ -155,6 +156,7 @@ public class DashboardMain {
             });
             ArrayNode result = m.createArrayNode();
             byDate.forEach((date, list) -> {
+                list.sort((a, b) -> b.path("uploadedAt").asText("").compareTo(a.path("uploadedAt").asText("")));
                 ObjectNode g = m.createObjectNode(); g.put("date", date);
                 ArrayNode arr = m.createArrayNode(); list.forEach(arr::add); g.set("uploads", arr);
                 result.add(g);
@@ -427,7 +429,7 @@ span.dim{color:#484f58}
 
 <div class="progress-section">
   <div class="title">Daily Platform Budget</div>
-  <div class="platforms-grid" id="platformProgress"></div>
+  <div id="platformProgress"></div>
 </div>
 
 <div class="run-status">
@@ -454,7 +456,7 @@ span.dim{color:#484f58}
 </div>
 
 <script>
-const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},facebook:{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},instagram:{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
+const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'instagram-video':{bg:'#c13b7a18',text:'#f0a8c8',dot:'#c13b7a',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
 function pc(p){return PC[p.toLowerCase()]||{bg:'#8b949e20',text:'#c9d1d9',dot:'#8b949e',domain:''};}
 function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';return`<img src="https://www.google.com/s2/favicons?domain=${c.domain}&sz=16" width="13" height="13" style="border-radius:2px;vertical-align:middle;margin-right:4px;position:relative;top:-1px" onerror="this.style.display='none'">`;}
 let D={uploads:[],downloads:[],failures:[],stats:{}};
@@ -537,8 +539,11 @@ function updateProgress(){
   const limits=D.stats.limits||{};
   const counts=D.stats.todayCounts||{};
   const fails=D.stats.todayFailCounts||{};
-  const platforms=Object.keys(limits);
-  const html=platforms.map(p=>{
+
+  const shortPlats=['youtube-short','instagram-reel','facebook-reel'];
+  const vidPlats=['youtube-video','instagram-video','facebook-video','dailymotion','bluesky','mastodon'];
+
+  function platCard(p){
     const lim=limits[p]||1;
     const ok=counts[p]||0;
     const bad=fails[p]||0;
@@ -547,15 +552,28 @@ function updateProgress(){
     const c=pc(p);
     const full=ok>=lim;
     const warn=!full&&okPct>=70;
-    const cardBorder=full?'border-color:#f8514966':bad>0?'border-color:#f8514933':warn?'border-color:#e3b34133':'';
+    const cardStyle=full?'border-color:#f8514966;opacity:.75':bad>0?'border-color:#f8514933':warn?'border-color:#e3b34133':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
     const labelColor=bad>0?'#f85149':full?'#e3b341':'#8b949e';
-    return`<div class="plat-progress" style="${cardBorder}">
-  <div class="plat-hdr"><span class="plat-name" style="color:${c.text}">${platIcon(p)}${p}</span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
+    const cappedTag=full?`<span style="font-size:9px;color:#f85149;background:#f8514920;padding:1px 5px;border-radius:3px;margin-left:5px;font-weight:700;letter-spacing:.05em">CAPPED</span>`:'';
+    return`<div class="plat-progress" style="${cardStyle}">
+  <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a>${cappedTag}</span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
   <div class="bar-bg"><div class="bar-ok" style="width:${okPct}%"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
 </div>`;
-  }).join('');
-  document.getElementById('platformProgress').innerHTML=html;
+  }
+
+  const shortHtml=shortPlats.filter(p=>p in limits).map(platCard).join('');
+  const vidHtml=vidPlats.filter(p=>p in limits).map(platCard).join('');
+
+  document.getElementById('platformProgress').innerHTML=`
+<div style="margin-bottom:10px">
+  <div style="font-size:10px;color:#e3b341;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-weight:600">&#9889; Short Form &middot; Reels</div>
+  <div class="platforms-grid">${shortHtml}</div>
+</div>
+<div>
+  <div style="font-size:10px;color:#79c0ff;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-weight:600">&#9654; Long Form &middot; Videos</div>
+  <div class="platforms-grid">${vidHtml}</div>
+</div>`;
 }
 
 function updateRunStatus(){
@@ -610,7 +628,7 @@ function renderToday(){
     const c=pc(u.platform);
     return`<div class="card">
   <div class="card-top"><span class="badge" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span><span class="ctime">${fmtTime(u.uploadedAt)}</span></div>
-  ${u.title?`<div class="ctitle">${esc(u.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
+  ${u.title?`<div class="ctitle">${u.url?`<a href="${esc(u.url)}" target="_blank" style="color:#f0f6fc;text-decoration:none">${esc(u.title)}</a>`:esc(u.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
   ${u.description?`<div class="cdesc">${esc(u.description.substring(0,150))}${u.description.length>150?'…':''}</div>`:''}
   ${u.hashtags?`<div class="ctags">${esc(tags(u.hashtags,8))}</div>`:''}
   <div class="cfooter"><span class="cfile">${esc(u.videoFile)}</span>${u.url?`<a class="clink" href="${esc(u.url)}" target="_blank">View ↗</a>`:''}</div>

@@ -25,25 +25,23 @@ import java.util.*;
 public class OrchestratorMain {
 
     static final boolean IS_MANUAL   = "true".equals(System.getProperty("manual"));
-    static final int MIN_VIDEOS   = IS_MANUAL ? 1 : 3;
-    static final int MAX_VIDEOS   = IS_MANUAL ? 1 : 6;
+    static final int MIN_VIDEOS   = IS_MANUAL ? 1 : 4;
+    static final int MAX_VIDEOS   = IS_MANUAL ? 1 : 9;
     static final int DELAY_MIN_MS = IS_MANUAL ? 0 : 25_000;
     static final int DELAY_MAX_MS = IS_MANUAL ? 1 : 120_000;
 
     record PlatformConfig(int dailyMax, int perRunMax) {}
 
     static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
-        "youtube-short", new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
-        "youtube-video", new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
-        // "tiktok",        new PlatformConfig(5,  2),
-        "instagram",     new PlatformConfig(5,  2),
-        "facebook",      new PlatformConfig(5,  2),
-        "dailymotion",   new PlatformConfig(12, 4),
-        "bluesky",       new PlatformConfig(25, 7),
-        "mastodon",      new PlatformConfig(15, 5)
-        // "linkedin"  — removed
-        // "okru"      — removed
-        // "rumble",      new PlatformConfig(8,  2)
+        "youtube-short",   new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
+        "youtube-video",   new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
+        "instagram-reel",  new PlatformConfig(3,  2),  // short-form reels
+        "instagram-video", new PlatformConfig(2,  1),  // regular feed video
+        "facebook-reel",   new PlatformConfig(3,  2),  // short-form reels
+        "facebook-video",  new PlatformConfig(2,  1),  // regular video post
+        "dailymotion",     new PlatformConfig(12, 4),
+        "bluesky",         new PlatformConfig(25, 7),
+        "mastodon",        new PlatformConfig(15, 5)
     );
 
     @FunctionalInterface
@@ -81,17 +79,15 @@ public class OrchestratorMain {
         SimpleTracker            tracker   = new SimpleTracker(Path.of(AppConfig.UPLOAD_LOG), mapper);
 
         Map<String, UploadFn> uploaders = new LinkedHashMap<>();
-        uploaders.put("youtube-short", (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
-        uploaders.put("youtube-video", (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+        uploaders.put("youtube-short",   (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+        uploaders.put("youtube-video",   (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+        uploaders.put("instagram-reel",  (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
+        uploaders.put("instagram-video", (p, t, d, h) -> instagram.uploadVideo(p, t, d, h));
+        uploaders.put("facebook-reel",   (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
+        uploaders.put("facebook-video",  (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
         uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
-        uploaders.put("facebook",    (p, t, d, h) -> facebook.upload(p, t, d, h));
-        uploaders.put("instagram",   (p, t, d, h) -> instagram.upload(p, t, d, h));
         uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d));
-        // uploaders.put("tiktok",      (p, t, d, h) -> tiktok.upload(p, t));
-        // uploaders.put("rumble",      (p, t, d, h) -> rumble.upload(p, t, d));
         uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d));
-        // uploaders.put("linkedin", (p, t, d, h) -> linkedin.upload(p, t, d));
-        // uploaders.put("okru",     (p, t, d, h) -> okru.upload(p, t, d));
 
         printDailyBudget(tracker);
 

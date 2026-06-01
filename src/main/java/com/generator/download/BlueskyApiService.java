@@ -97,7 +97,7 @@ public class BlueskyApiService {
 
         return videoPosts.stream()
             .sorted(Comparator.comparingInt(VideoPost::engagementScore).reversed())
-            .limit(8)
+            .limit(12)
             .toList();
     }
 
