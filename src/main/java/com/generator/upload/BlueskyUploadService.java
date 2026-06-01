@@ -42,15 +42,18 @@ public class BlueskyUploadService {
         }
     }
 
+    private static final long MAX_UPLOAD_BYTES = 90L * 1024 * 1024; // Bluesky hard limit ~100 MB
+
     private File reencodeVideo(Path videoPath) throws Exception {
         File out = File.createTempFile("bluesky-", ".mp4");
         out.deleteOnExit();
-        // pix_fmt yuv420p + even-dimension scale = required for Bluesky compatibility
+        // 4 Mbit/s cap keeps short clips well under the 90 MB limit
         ProcessBuilder pb = new ProcessBuilder(
             "ffmpeg", "-i", videoPath.toAbsolutePath().toString(),
             "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
             "-pix_fmt", "yuv420p",
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-b:v", "4M", "-maxrate", "4M", "-bufsize", "8M",
             "-c:a", "aac", "-b:a", "128k", "-ac", "2",
             "-movflags", "+faststart",
             out.getAbsolutePath(), "-y"
@@ -60,7 +63,12 @@ public class BlueskyUploadService {
         String ffmpegOutput = new String(p.getInputStream().readAllBytes());
         int code = p.waitFor();
         if (code != 0) throw new RuntimeException("ffmpeg re-encode failed (exit " + code + "): " + ffmpegOutput.substring(Math.max(0, ffmpegOutput.length()-300)));
-        System.out.println("[Bluesky] Re-encoded: " + out.getName() + " (" + out.length()/1024 + " KB)");
+        long kb = out.length() / 1024;
+        System.out.println("[Bluesky] Re-encoded: " + out.getName() + " (" + kb + " KB)");
+        if (out.length() > MAX_UPLOAD_BYTES) {
+            out.delete();
+            throw new RuntimeException("Video too large after re-encode (" + kb + " KB > 90 MB limit) — skipping");
+        }
         return out;
     }
 
@@ -93,7 +101,9 @@ public class BlueskyUploadService {
         String jobId;
         try (Response response = uploadClient.newCall(uploadRequest).execute()) {
             String raw = response.body().string();
-            System.out.println("Bluesky video upload: " + raw.substring(0, Math.min(200, raw.length())));
+            System.out.println("[Bluesky] Video upload response: " + raw.substring(0, Math.min(200, raw.length())));
+            if (raw.startsWith("<") || !response.isSuccessful())
+                throw new RuntimeException("Video upload failed (HTTP " + response.code() + ") — server returned non-JSON");
             JsonNode json = mapper.readTree(raw);
             if (json.has("error")) throw new RuntimeException("Video upload failed: " + json.get("error").asText());
             jobId = json.get("jobId").asText();

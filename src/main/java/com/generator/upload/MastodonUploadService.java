@@ -37,8 +37,9 @@ public class MastodonUploadService {
             .post(mediaBody)
             .build();
 
-        // Force IPv4 to avoid IPv6 routing failures on some networks
+        // Force IPv4 and HTTP/1.1 — Mastodon connections fail with HTTP/2 stream resets
         OkHttpClient ipv4Client = client.newBuilder()
+                .protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1))
                 .dns(host -> Dns.SYSTEM.lookup(host).stream()
                         .filter(a -> a instanceof Inet4Address)
                         .collect(Collectors.toList()))

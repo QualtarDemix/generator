@@ -59,10 +59,13 @@ public class FacebookUploadService {
 
         try (Response response = client.newCall(request).execute()) {
             String raw = response.body().string();
-            System.out.println("[Facebook] Video response: " + raw);
+            System.out.println("[Facebook] Video response: " + raw.substring(0, Math.min(raw.length(), 300)));
+            if (raw.isEmpty()) throw new RuntimeException("Empty response from Facebook API (HTTP " + response.code() + ")");
             JsonNode json = mapper.readTree(raw);
             if (json.has("error")) throw new RuntimeException("Facebook API error: " + json.get("error"));
-            String videoId = json.get("id").asText();
+            JsonNode idNode = json.get("id");
+            if (idNode == null) throw new RuntimeException("No video ID in Facebook response: " + raw.substring(0, Math.min(raw.length(), 200)));
+            String videoId = idNode.asText();
             String videoUrl = "https://www.facebook.com/" + AppConfig.FACEBOOK_PAGE_ID + "/videos/" + videoId;
             System.out.println("[Facebook] Video uploaded! " + videoUrl);
             return videoUrl;

@@ -99,7 +99,12 @@ public class DashboardMain {
                     for (JsonNode item : e.getValue()) {
                         String at   = item.path("failedAt").asText("");
                         String plat = item.path("platform").asText("");
-                        if (at.startsWith(today) && !plat.isEmpty())
+                        // failedAt is a UTC Instant — convert to local date before comparing
+                        String failDate = "";
+                        try { failDate = java.time.Instant.parse(at)
+                                .atZone(java.time.ZoneId.systemDefault())
+                                .toLocalDate().toString(); } catch (Exception ignored) {}
+                        if (today.equals(failDate) && !plat.isEmpty())
                             todayFailCounts.put(plat, todayFailCounts.path(plat).asInt(0) + 1);
                     }
                 });
