@@ -72,25 +72,27 @@ public class YouTubeUploadService {
         return new AuthorizationCodeInstalledApp(flow, receiver).authorize("user");
     }
 
-    public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
-        System.out.println("Uploading to YouTube...");
-
-        int maxRetries = 1;
-        for (int attempt = 1; attempt <= maxRetries; attempt++) {
-            try {
-                return doUpload(videoPath, title, description, hashtags);
-            } catch (Exception e) {
-                System.out.println("[YouTube] Attempt " + attempt + " failed: " + e.getMessage());
-                if (attempt == maxRetries) throw e;
-                Thread.sleep(10000);
-            }
-        }
-        throw new RuntimeException("Upload failed after " + maxRetries + " attempts");
+    public String uploadShort(Path videoPath, String title, String description, String hashtags) throws Exception {
+        System.out.println("[YouTube] Uploading as Short...");
+        // Shorts: title must contain #Shorts, ≤60s vertical video
+        String shortTitle = title.contains("#Shorts") ? title : title + " #Shorts";
+        if (shortTitle.length() > 100) shortTitle = shortTitle.substring(0, 97) + "...";
+        return doUpload(videoPath, shortTitle, description, hashtags + " #Shorts", true);
     }
 
-    private String doUpload(Path videoPath, String title, String description, String hashtags) throws Exception {
+    public String uploadVideo(Path videoPath, String title, String description, String hashtags) throws Exception {
+        System.out.println("[YouTube] Uploading as regular video...");
+        return doUpload(videoPath, title, description, hashtags, false);
+    }
+
+    /** @deprecated use uploadShort or uploadVideo */
+    public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
+        return uploadShort(videoPath, title, description, hashtags);
+    }
+
+    private String doUpload(Path videoPath, String title, String description, String hashtags, boolean isShort) throws Exception {
         List<String> tags = new ArrayList<>();
-        tags.add("shorts");
+        if (isShort) tags.add("shorts");
         for (String h : hashtags.split("\\s+")) {
             String t = h.replaceAll("#", "").trim();
             if (!t.isEmpty()) tags.add(t);
@@ -100,7 +102,7 @@ public class YouTubeUploadService {
         snippet.setTitle(title);
         snippet.setDescription(description + "\n\n" + hashtags);
         snippet.setTags(tags);
-        snippet.setCategoryId("27");
+        snippet.setCategoryId("27"); // Education/Entertainment
 
         VideoStatus status = new VideoStatus();
         status.setPrivacyStatus("public");
@@ -112,28 +114,28 @@ public class YouTubeUploadService {
 
         File videoFile = videoPath.toFile();
         InputStreamContent mediaContent = new InputStreamContent(
-                "video/mp4",
-                new FileInputStream(videoFile)
-        );
+                "video/mp4", new FileInputStream(videoFile));
         mediaContent.setLength(videoFile.length());
 
         YouTube.Videos.Insert insert = youtube.videos()
                 .insert(List.of("snippet", "status"), video, mediaContent);
 
-        insert.getMediaHttpUploader()
-                .setProgressListener(uploader -> {
-                    switch (uploader.getUploadState()) {
-                        case INITIATION_STARTED  -> System.out.println("[YouTube] Starting upload...");
-                        case INITIATION_COMPLETE -> System.out.println("[YouTube] Initiation complete...");
-                        case MEDIA_IN_PROGRESS   -> System.out.printf("[YouTube] Uploading: %.1f%%%n", uploader.getProgress() * 100);
-                        case MEDIA_COMPLETE      -> System.out.println("[YouTube] Upload complete!");
-                    }
-                });
+        final String label = isShort ? "[YouTube Short]" : "[YouTube Video]";
+        insert.getMediaHttpUploader().setProgressListener(uploader -> {
+            switch (uploader.getUploadState()) {
+                case INITIATION_STARTED  -> System.out.println(label + " Starting upload...");
+                case INITIATION_COMPLETE -> System.out.println(label + " Initiation complete...");
+                case MEDIA_IN_PROGRESS   -> System.out.printf(label + " Uploading: %.1f%%%n", uploader.getProgress() * 100);
+                case MEDIA_COMPLETE      -> System.out.println(label + " Upload complete!");
+            }
+        });
 
         Video uploaded = insert.execute();
         String videoId = uploaded.getId();
-        String url = "https://www.youtube.com/shorts/" + videoId;
-        System.out.println("Uploaded to YouTube! " + url);
+        String url = isShort
+            ? "https://www.youtube.com/shorts/" + videoId
+            : "https://www.youtube.com/watch?v=" + videoId;
+        System.out.println(label + " Uploaded! " + url);
         return url;
     }
 }

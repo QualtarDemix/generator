@@ -33,15 +33,16 @@ public class OrchestratorMain {
     record PlatformConfig(int dailyMax, int perRunMax) {}
 
     static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
-        "youtube",     new PlatformConfig(3,  2),   // careful — 3/day max, 2/run
-        // "tiktok",      new PlatformConfig(5,  2),
-        "instagram",   new PlatformConfig(5,  2),
-        "facebook",    new PlatformConfig(5,  2),
-        "dailymotion", new PlatformConfig(12, 4),
-        "bluesky",     new PlatformConfig(25, 7),   // high budget — push more here
-        "mastodon",    new PlatformConfig(15, 5)
-        // "linkedin"  — removed (too professional / low ROI for shorts)
-        // "okru"      — removed (did not work out)
+        "youtube-short", new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
+        "youtube-video", new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
+        // "tiktok",        new PlatformConfig(5,  2),
+        "instagram",     new PlatformConfig(5,  2),
+        "facebook",      new PlatformConfig(5,  2),
+        "dailymotion",   new PlatformConfig(12, 4),
+        "bluesky",       new PlatformConfig(25, 7),
+        "mastodon",      new PlatformConfig(15, 5)
+        // "linkedin"  — removed
+        // "okru"      — removed
         // "rumble",      new PlatformConfig(8,  2)
     );
 
@@ -80,7 +81,8 @@ public class OrchestratorMain {
         SimpleTracker            tracker   = new SimpleTracker(Path.of(AppConfig.UPLOAD_LOG), mapper);
 
         Map<String, UploadFn> uploaders = new LinkedHashMap<>();
-        uploaders.put("youtube",     (p, t, d, h) -> youtube.upload(p, t, d, h));
+        uploaders.put("youtube-short", (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+        uploaders.put("youtube-video", (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
         uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
         uploaders.put("facebook",    (p, t, d, h) -> facebook.upload(p, t, d, h));
         uploaders.put("instagram",   (p, t, d, h) -> instagram.upload(p, t, d, h));
