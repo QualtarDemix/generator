@@ -47,9 +47,10 @@ public class BlueskyUploadService {
     private File reencodeVideo(Path videoPath) throws Exception {
         File out = File.createTempFile("bluesky-", ".mp4");
         out.deleteOnExit();
-        // 4 Mbit/s cap keeps short clips well under the 90 MB limit
+        // 4 Mbit/s + max 175s duration → at most ~87 MB (Bluesky hard limit 90 MB)
         ProcessBuilder pb = new ProcessBuilder(
             "ffmpeg", "-i", videoPath.toAbsolutePath().toString(),
+            "-t", "175",
             "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
             "-pix_fmt", "yuv420p",
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",

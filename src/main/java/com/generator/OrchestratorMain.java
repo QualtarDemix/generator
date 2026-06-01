@@ -139,7 +139,6 @@ public class OrchestratorMain {
                 System.out.println("  Humanized:      " + meta.title());
 
                 List<String> candidates = new ArrayList<>(uploaders.keySet());
-                candidates.remove(source);
                 candidates.removeIf(p -> tracker.isUploaded(downloadedFile, p));
                 candidates.removeIf(p -> {
                     PlatformConfig cfg = PLATFORM_LIMITS.get(p);
