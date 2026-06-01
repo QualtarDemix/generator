@@ -1,0 +1,180 @@
+package com.generator.upload;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import okhttp3.*;
+
+import java.io.File;
+import java.nio.file.Path;
+import java.time.Instant;
+
+public class BlueskyUploadService {
+
+    private static final String BASE_URL   = "https://bsky.social/xrpc";
+    private static final String IDENTIFIER = com.generator.config.Secrets.get("BLUESKY_IDENTIFIER");
+    private static final String PASSWORD   = com.generator.config.Secrets.get("BLUESKY_PASSWORD");
+
+    private final OkHttpClient client;
+    private final ObjectMapper mapper;
+
+    public BlueskyUploadService(OkHttpClient client, ObjectMapper mapper) {
+        this.client = client;
+        this.mapper = mapper;
+    }
+
+    private JsonNode createSession() throws Exception {
+        ObjectNode body = mapper.createObjectNode();
+        body.put("identifier", IDENTIFIER);
+        body.put("password", PASSWORD);
+
+        Request request = new Request.Builder()
+            .url(BASE_URL + "/com.atproto.server.createSession")
+            .post(RequestBody.create(mapper.writeValueAsBytes(body), MediaType.get("application/json")))
+            .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String raw = response.body().string();
+            System.out.println("Bluesky session: " + raw.substring(0, Math.min(200, raw.length())));
+            JsonNode json = mapper.readTree(raw);
+            if (json.has("error")) throw new RuntimeException("Auth failed: " + json.get("message").asText());
+            return json;
+        }
+    }
+
+    private File reencodeVideo(Path videoPath) throws Exception {
+        File out = File.createTempFile("bluesky-", ".mp4");
+        out.deleteOnExit();
+        // pix_fmt yuv420p + even-dimension scale = required for Bluesky compatibility
+        ProcessBuilder pb = new ProcessBuilder(
+            "ffmpeg", "-i", videoPath.toAbsolutePath().toString(),
+            "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
+            "-pix_fmt", "yuv420p",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+            "-movflags", "+faststart",
+            out.getAbsolutePath(), "-y"
+        );
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String ffmpegOutput = new String(p.getInputStream().readAllBytes());
+        int code = p.waitFor();
+        if (code != 0) throw new RuntimeException("ffmpeg re-encode failed (exit " + code + "): " + ffmpegOutput.substring(Math.max(0, ffmpegOutput.length()-300)));
+        System.out.println("[Bluesky] Re-encoded: " + out.getName() + " (" + out.length()/1024 + " KB)");
+        return out;
+    }
+
+    private String getServiceToken(String pdsUrl, String accessToken) throws Exception {
+        String pdsDid = "did:web:" + pdsUrl.replace("https://", "");
+        Request request = new Request.Builder()
+            .url(pdsUrl + "/xrpc/com.atproto.server.getServiceAuth?aud=" + pdsDid + "&lxm=com.atproto.repo.uploadBlob")
+            .header("Authorization", "Bearer " + accessToken)
+            .get()
+            .build();
+        try (Response response = client.newCall(request).execute()) {
+            JsonNode json = mapper.readTree(response.body().string());
+            return json.get("token").asText();
+        }
+    }
+
+    private JsonNode uploadVideo(String serviceToken, String accessToken, String did, File videoFile) throws Exception {
+        OkHttpClient uploadClient = client.newBuilder()
+            .readTimeout(java.time.Duration.ofMinutes(5))
+            .writeTimeout(java.time.Duration.ofMinutes(5))
+            .build();
+
+        Request uploadRequest = new Request.Builder()
+            .url("https://video.bsky.app/xrpc/app.bsky.video.uploadVideo?did=" + did + "&name=short.mp4")
+            .header("Authorization", "Bearer " + serviceToken)
+            .header("Content-Type", "video/mp4")
+            .post(RequestBody.create(videoFile, MediaType.get("video/mp4")))
+            .build();
+
+        String jobId;
+        try (Response response = uploadClient.newCall(uploadRequest).execute()) {
+            String raw = response.body().string();
+            System.out.println("Bluesky video upload: " + raw.substring(0, Math.min(200, raw.length())));
+            JsonNode json = mapper.readTree(raw);
+            if (json.has("error")) throw new RuntimeException("Video upload failed: " + json.get("error").asText());
+            jobId = json.get("jobId").asText();
+        }
+
+        System.out.println("[Bluesky] Processing jobId: " + jobId);
+        for (int i = 0; i < 40; i++) {
+            Thread.sleep(4000);
+            Request statusRequest = new Request.Builder()
+                .url("https://video.bsky.app/xrpc/app.bsky.video.getJobStatus?jobId=" + jobId)
+                .header("Authorization", "Bearer " + accessToken)
+                .get()
+                .build();
+            try (Response response = client.newCall(statusRequest).execute()) {
+                JsonNode status = mapper.readTree(response.body().string());
+                String state = status.path("jobStatus").path("state").asText();
+                System.out.println("[Bluesky] State: " + state);
+                if ("JOB_STATE_COMPLETED".equals(state)) return status.path("jobStatus").path("blob");
+                if ("JOB_STATE_FAILED".equals(state))
+                    throw new RuntimeException("Video processing failed: " + status.path("jobStatus").path("error").asText());
+            }
+        }
+        throw new RuntimeException("Video processing timed out");
+    }
+
+    private String createPost(String accessToken, String pdsUrl, String did, JsonNode blob, String title, String description) throws Exception {
+        ObjectNode embed = mapper.createObjectNode();
+        embed.put("$type", "app.bsky.embed.video");
+        embed.set("video", blob);
+        ObjectNode aspectRatio = mapper.createObjectNode();
+        aspectRatio.put("width", 1080);
+        aspectRatio.put("height", 1920);
+        embed.set("aspectRatio", aspectRatio);
+
+        String text = title + "\n\n" + description + "\n\n#facts #didyouknow #fyp";
+        if (text.length() > 300) text = text.substring(0, 297) + "...";
+
+        ObjectNode record = mapper.createObjectNode();
+        record.put("$type", "app.bsky.feed.post");
+        record.put("text", text);
+        record.put("createdAt", Instant.now().toString());
+        record.set("embed", embed);
+
+        ObjectNode body = mapper.createObjectNode();
+        body.put("repo", did);
+        body.put("collection", "app.bsky.feed.post");
+        body.set("record", record);
+
+        Request request = new Request.Builder()
+            .url(pdsUrl + "/xrpc/com.atproto.repo.createRecord")
+            .header("Authorization", "Bearer " + accessToken)
+            .post(RequestBody.create(mapper.writeValueAsBytes(body), MediaType.get("application/json")))
+            .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String raw = response.body().string();
+            System.out.println("Bluesky post: " + raw);
+            JsonNode json = mapper.readTree(raw);
+            if (json.has("error")) throw new RuntimeException("Post failed: " + json.get("message").asText());
+            String uri = json.get("uri").asText();
+            String rkey = uri.substring(uri.lastIndexOf('/') + 1);
+            return "https://bsky.app/profile/" + did + "/post/" + rkey;
+        }
+    }
+
+    public String upload(Path videoPath, String title, String description) throws Exception {
+        System.out.println("Uploading to Bluesky...");
+
+        JsonNode session = createSession();
+        String accessToken = session.get("accessJwt").asText();
+        String did = session.get("did").asText();
+        String pdsUrl = session.get("didDoc").get("service").get(0).get("serviceEndpoint").asText();
+        System.out.println("[Bluesky] Authenticated as: " + session.get("handle").asText() + " PDS: " + pdsUrl);
+
+        String serviceToken = getServiceToken(pdsUrl, accessToken);
+        File reencoded = reencodeVideo(videoPath);
+        JsonNode blob = uploadVideo(serviceToken, accessToken, did, reencoded);
+        System.out.println("[Bluesky] Video processed and ready");
+
+        String postUrl = createPost(accessToken, pdsUrl, did, blob, title, description);
+        System.out.println("Uploaded to Bluesky! " + postUrl);
+        return postUrl;
+    }
+}

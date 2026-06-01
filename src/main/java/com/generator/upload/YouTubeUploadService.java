@@ -1,0 +1,139 @@
+package com.generator.upload;
+
+import com.google.api.client.auth.oauth2.Credential;
+import com.google.api.client.extensions.java6.auth.oauth2.AuthorizationCodeInstalledApp;
+import com.google.api.client.extensions.jetty.auth.oauth2.LocalServerReceiver;
+import com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeFlow;
+import com.google.api.client.googleapis.auth.oauth2.GoogleClientSecrets;
+import com.google.api.client.googleapis.javanet.GoogleNetHttpTransport;
+import com.google.api.client.googleapis.json.GoogleJsonResponseException;
+import com.google.api.client.http.InputStreamContent;
+import com.google.api.client.json.jackson2.JacksonFactory;
+import com.google.api.client.util.store.FileDataStoreFactory;
+import com.google.api.services.youtube.YouTube;
+import com.google.api.services.youtube.model.Video;
+import com.google.api.services.youtube.model.VideoSnippet;
+import com.google.api.services.youtube.model.VideoStatus;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileReader;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+public class YouTubeUploadService {
+
+    private static final String APPLICATION_NAME = "Generator";
+    private static final JacksonFactory JSON_FACTORY = JacksonFactory.getDefaultInstance();
+    private static final String TOKENS_DIR = "./tokens";
+    private static final List<String> SCOPES = List.of(
+            "https://www.googleapis.com/auth/youtube.upload",
+            "https://www.googleapis.com/auth/youtube.readonly"
+    );
+
+    private final YouTube youtube;
+
+    public YouTubeUploadService() throws Exception {
+        Credential credential = authorize();
+        this.youtube = new YouTube.Builder(
+            GoogleNetHttpTransport.newTrustedTransport(),
+            JSON_FACTORY,
+            credential
+        ).setApplicationName(APPLICATION_NAME)
+                .setHttpRequestInitializer(request -> {
+                    credential.initialize(request);
+                    request.setConnectTimeout(3 * 60000);
+                    request.setReadTimeout(10 * 60000);
+                })
+                .build();
+    }
+
+    private Credential authorize() throws Exception {
+        GoogleClientSecrets clientSecrets = GoogleClientSecrets.load(
+            JSON_FACTORY,
+            new FileReader("client_secrets.json")
+        );
+
+        GoogleAuthorizationCodeFlow flow = new GoogleAuthorizationCodeFlow.Builder(
+            GoogleNetHttpTransport.newTrustedTransport(),
+            JSON_FACTORY,
+            clientSecrets,
+            SCOPES
+        )
+        .setDataStoreFactory(new FileDataStoreFactory(new File(TOKENS_DIR)))
+        .setAccessType("offline")
+        .build();
+
+        LocalServerReceiver receiver = new LocalServerReceiver.Builder()
+            .setPort(-1)
+            .build();
+
+        return new AuthorizationCodeInstalledApp(flow, receiver).authorize("user");
+    }
+
+    public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
+        System.out.println("Uploading to YouTube...");
+
+        int maxRetries = 1;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                return doUpload(videoPath, title, description, hashtags);
+            } catch (Exception e) {
+                System.out.println("[YouTube] Attempt " + attempt + " failed: " + e.getMessage());
+                if (attempt == maxRetries) throw e;
+                Thread.sleep(10000);
+            }
+        }
+        throw new RuntimeException("Upload failed after " + maxRetries + " attempts");
+    }
+
+    private String doUpload(Path videoPath, String title, String description, String hashtags) throws Exception {
+        List<String> tags = new ArrayList<>();
+        tags.add("shorts");
+        for (String h : hashtags.split("\\s+")) {
+            String t = h.replaceAll("#", "").trim();
+            if (!t.isEmpty()) tags.add(t);
+        }
+
+        VideoSnippet snippet = new VideoSnippet();
+        snippet.setTitle(title);
+        snippet.setDescription(description + "\n\n" + hashtags);
+        snippet.setTags(tags);
+        snippet.setCategoryId("27");
+
+        VideoStatus status = new VideoStatus();
+        status.setPrivacyStatus("public");
+        status.setSelfDeclaredMadeForKids(false);
+
+        Video video = new Video();
+        video.setSnippet(snippet);
+        video.setStatus(status);
+
+        File videoFile = videoPath.toFile();
+        InputStreamContent mediaContent = new InputStreamContent(
+                "video/mp4",
+                new FileInputStream(videoFile)
+        );
+        mediaContent.setLength(videoFile.length());
+
+        YouTube.Videos.Insert insert = youtube.videos()
+                .insert(List.of("snippet", "status"), video, mediaContent);
+
+        insert.getMediaHttpUploader()
+                .setProgressListener(uploader -> {
+                    switch (uploader.getUploadState()) {
+                        case INITIATION_STARTED  -> System.out.println("[YouTube] Starting upload...");
+                        case INITIATION_COMPLETE -> System.out.println("[YouTube] Initiation complete...");
+                        case MEDIA_IN_PROGRESS   -> System.out.printf("[YouTube] Uploading: %.1f%%%n", uploader.getProgress() * 100);
+                        case MEDIA_COMPLETE      -> System.out.println("[YouTube] Upload complete!");
+                    }
+                });
+
+        Video uploaded = insert.execute();
+        String videoId = uploaded.getId();
+        String url = "https://www.youtube.com/shorts/" + videoId;
+        System.out.println("Uploaded to YouTube! " + url);
+        return url;
+    }
+}

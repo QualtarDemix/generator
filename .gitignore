@@ -1,0 +1,27 @@
+# Build output
+target/
+dependency-reduced-pom.xml
+
+# Runtime media (videos, logs, state — never commit these)
+media/
+
+# OAuth tokens and secrets — NEVER commit
+tokens/
+client_secrets.json
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Temp files
+*.tmp
+*.class
+
+# Local credentials and platform accounts
+/secrets.properties
+/workers.json
+.env
+.env.*
+!.env.example
+client_secret*.json

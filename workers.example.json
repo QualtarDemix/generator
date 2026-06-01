@@ -1,0 +1,86 @@
+[
+  {
+    "id": "worker1",
+    "name": "Media Neutek",
+    "niche": "cricket",
+    "disabledPlatforms": [],
+    "youtube": {
+      "tokenDir": "./tokens"
+    },
+    "facebook": {
+      "pageId": "",
+      "userToken": ""
+    },
+    "instagram": {
+      "userId": "",
+      "accessToken": ""
+    },
+    "dailymotion": {
+      "apiKey": "",
+      "apiSecret": "",
+      "tokenFile": "./media/dailymotion_token.json"
+    },
+    "snapchat": {
+      "clientId": "",
+      "clientSecret": "",
+      "publicProfileId": "",
+      "tokenFile": "./media/snapchat_token.json"
+    }
+  },
+  {
+    "id": "worker2",
+    "name": "BhojpuriDhamaka",
+    "niche": "bhojpuri",
+    "youtube": {
+      "tokenDir": "./tokens/worker2",
+      "secretsFile": "./tokens/worker2/client_secrets.json"
+    },
+    "facebook": {
+      "pageId": "",
+      "userToken": ""
+    },
+    "instagram": {
+      "userId": "",
+      "accessToken": ""
+    },
+    "dailymotion": {
+      "apiKey": "",
+      "apiSecret": "",
+      "tokenFile": "./media/dailymotion_token_worker2.json"
+    },
+    "snapchat": {
+      "clientId": "",
+      "clientSecret": "",
+      "publicProfileId": "",
+      "tokenFile": "./media/snapchat_token_worker2.json"
+    }
+  },
+  {
+    "id": "worker3",
+    "name": "Percolator",
+    "niche": "cursed",
+    "youtube": {
+      "tokenDir": "./tokens/worker3",
+      "secretsFile": "./tokens/worker3/client_secrets.json"
+    },
+    "facebook": {
+      "pageId": "",
+      "userToken": ""
+    },
+    "instagram": {
+      "userId": "",
+      "accessToken": ""
+    },
+    "dailymotion": {
+      "apiKey": "",
+      "apiSecret": "",
+      "tokenFile": "./media/dailymotion_token_worker3.json"
+    },
+    "snapchat": {
+      "clientId": "",
+      "clientSecret": "",
+      "publicProfileId": "",
+      "tokenFile": "./media/snapchat_token_worker3.json"
+    }
+  }
+]

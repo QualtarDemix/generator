@@ -1,0 +1,274 @@
+package com.generator;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.generator.config.AppConfig;
+import com.generator.service.MetadataHumanizerService;
+import com.generator.service.MetadataHumanizerService.HumanizedMeta;
+import com.generator.service.TrendingHashtagService;
+import com.generator.upload.*;
+import okhttp3.OkHttpClient;
+
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+
+/**
+ * Orchestrator: reads downloaded viral videos, humanizes metadata via Groq,
+ * then uploads to random platforms (excluding source).
+ *
+ * Run: java -cp target/generator-fat.jar com.generator.OrchestratorMain
+ */
+public class OrchestratorMain {
+
+    static final boolean IS_MANUAL   = "true".equals(System.getProperty("manual"));
+    static final int MIN_VIDEOS   = IS_MANUAL ? 1 : 3;
+    static final int MAX_VIDEOS   = IS_MANUAL ? 1 : 6;
+    static final int DELAY_MIN_MS = IS_MANUAL ? 0 : 25_000;
+    static final int DELAY_MAX_MS = IS_MANUAL ? 1 : 120_000;
+
+    record PlatformConfig(int dailyMax, int perRunMax) {}
+
+    static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
+        "youtube",     new PlatformConfig(3,  2),   // careful — 3/day max, 2/run
+        // "tiktok",      new PlatformConfig(5,  2),
+        "instagram",   new PlatformConfig(5,  2),
+        "facebook",    new PlatformConfig(5,  2),
+        "dailymotion", new PlatformConfig(12, 4),
+        "bluesky",     new PlatformConfig(25, 7),   // high budget — push more here
+        "mastodon",    new PlatformConfig(15, 5)
+        // "linkedin"  — removed (too professional / low ROI for shorts)
+        // "okru"      — removed (did not work out)
+        // "rumble",      new PlatformConfig(8,  2)
+    );
+
+    @FunctionalInterface
+    interface UploadFn {
+        String upload(Path video, String title, String description, String hashtags) throws Exception;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        System.out.println("=".repeat(60));
+        System.out.println("  Orchestrator started at " + ts);
+        System.out.println("=".repeat(60));
+
+        Random rnd = new Random();
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(Duration.ofSeconds(30))
+                .readTimeout(Duration.ofMinutes(5))
+                .writeTimeout(Duration.ofMinutes(5))
+                .build();
+        ObjectMapper mapper = new ObjectMapper();
+
+        YouTubeUploadService     youtube     = new YouTubeUploadService();
+        MastodonUploadService    mastodon    = new MastodonUploadService(client, mapper);
+        FacebookUploadService    facebook    = new FacebookUploadService(client, mapper);
+        InstagramUploadService   instagram   = new InstagramUploadService(client, mapper);
+        DailymotionUploadService dailymotion = new DailymotionUploadService(client, mapper);
+        // TiktokUploadService      tiktok      = new TiktokUploadService(client, mapper);
+        // RumbleUploadService      rumble      = new RumbleUploadService();
+        BlueskyUploadService     bluesky     = new BlueskyUploadService(client, mapper);
+        // LinkedInUploadService linkedin = new LinkedInUploadService();  // removed
+        // OkRuUploadService     okru     = new OkRuUploadService(client, mapper);  // removed
+
+        TrendingHashtagService   trending  = new TrendingHashtagService(client, mapper);
+        MetadataHumanizerService humanizer = new MetadataHumanizerService(client, mapper);
+        SimpleTracker            tracker   = new SimpleTracker(Path.of(AppConfig.UPLOAD_LOG), mapper);
+
+        Map<String, UploadFn> uploaders = new LinkedHashMap<>();
+        uploaders.put("youtube",     (p, t, d, h) -> youtube.upload(p, t, d, h));
+        uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
+        uploaders.put("facebook",    (p, t, d, h) -> facebook.upload(p, t, d, h));
+        uploaders.put("instagram",   (p, t, d, h) -> instagram.upload(p, t, d, h));
+        uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d));
+        // uploaders.put("tiktok",      (p, t, d, h) -> tiktok.upload(p, t));
+        // uploaders.put("rumble",      (p, t, d, h) -> rumble.upload(p, t, d));
+        uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d));
+        // uploaders.put("linkedin", (p, t, d, h) -> linkedin.upload(p, t, d));
+        // uploaders.put("okru",     (p, t, d, h) -> okru.upload(p, t, d));
+
+        printDailyBudget(tracker);
+
+        String trendingHashtags = trending.getTrendingHashtags();
+        System.out.println("Trending: " + trendingHashtags + "\n");
+
+        Map<String, Integer> runCounts = new HashMap<>();
+        int totalUploaded = 0;
+
+        for (String source : List.of("bluesky", "dailymotion")) {
+            Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
+            if (!Files.exists(metaFile)) {
+                System.out.println("[" + source + "] metadata.json not found — run the downloader first.");
+                continue;
+            }
+
+            JsonNode videos = mapper.readTree(metaFile.toFile());
+            if (!videos.isArray() || videos.isEmpty()) continue;
+
+            List<JsonNode> ready = new ArrayList<>();
+            for (JsonNode v : videos) {
+                String file = v.path("downloadedFile").asText("");
+                if (!file.isEmpty() && Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file))) {
+                    ready.add(v);
+                }
+            }
+
+            if (ready.isEmpty()) {
+                System.out.println("[" + source + "] No downloaded videos found.");
+                continue;
+            }
+
+            Collections.shuffle(ready, rnd);
+            int pickCount = MIN_VIDEOS + rnd.nextInt(MAX_VIDEOS - MIN_VIDEOS + 1);
+            List<JsonNode> batch = ready.subList(0, Math.min(pickCount, ready.size()));
+            System.out.println("[" + source.toUpperCase() + "] Processing " + batch.size() + " video(s)...");
+
+            for (JsonNode video : batch) {
+                String downloadedFile = video.path("downloadedFile").asText();
+                Path   videoPath      = Path.of(AppConfig.VIRAL_REELS_DIR, source, downloadedFile);
+
+                String origTitle = video.path("title").asText(video.path("postId").asText("video"));
+                String origDesc  = video.path("description").asText(null);
+                List<String> origTags = new ArrayList<>();
+                for (JsonNode ht : video.path("hashtags")) origTags.add(ht.asText());
+
+                System.out.println("\n  File:           " + downloadedFile);
+                System.out.println("  Original title: " + origTitle);
+
+                HumanizedMeta meta = humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags);
+                System.out.println("  Humanized:      " + meta.title());
+
+                List<String> candidates = new ArrayList<>(uploaders.keySet());
+                candidates.remove(source);
+                candidates.removeIf(p -> tracker.isUploaded(downloadedFile, p));
+                candidates.removeIf(p -> {
+                    PlatformConfig cfg = PLATFORM_LIMITS.get(p);
+                    if (cfg == null) return false;
+                    if (tracker.countToday(p) >= cfg.dailyMax()) return true;  // always respect daily budget
+                    if (IS_MANUAL) return false;                                // manual: skip per-run cap only
+                    return runCounts.getOrDefault(p, 0) >= cfg.perRunMax();
+                });
+
+                if (candidates.isEmpty()) {
+                    System.out.println("  No available platforms (all capped or uploaded), skipping.");
+                    continue;
+                }
+
+                Collections.shuffle(candidates, rnd);
+                System.out.println("  Platforms available: " + candidates);
+
+                for (String platform : candidates) {
+                    int delaySec = (DELAY_MIN_MS + rnd.nextInt(DELAY_MAX_MS - DELAY_MIN_MS)) / 1000;
+                    System.out.printf("  [%s] waiting %ds...%n", platform, delaySec);
+                    Thread.sleep((long) delaySec * 1000);
+
+                    try {
+                        String url = uploaders.get(platform).upload(videoPath, meta.title(), meta.description(), meta.hashtags());
+                        tracker.markUploaded(downloadedFile, platform, meta.title(), meta.description(), meta.hashtags(), url);
+                        runCounts.merge(platform, 1, Integer::sum);
+                        System.out.println("  [OK]   " + platform + " -> " + url);
+                        totalUploaded++;
+                    } catch (Exception e) {
+                        System.out.println("  [FAIL] " + platform + ": " + e.getMessage());
+                        try { tracker.markFailed(downloadedFile, platform, meta.title(), e.getMessage()); } catch (Exception ignored) {}
+                    }
+
+                    PlatformConfig cfg = PLATFORM_LIMITS.get(platform);
+                    if (!IS_MANUAL && cfg != null && runCounts.getOrDefault(platform, 0) >= cfg.perRunMax()) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        System.out.println("\n" + "=".repeat(60));
+        System.out.println("  Done. Total uploads this run: " + totalUploaded);
+        printDailyBudget(tracker);
+        System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        System.out.println("=".repeat(60));
+    }
+
+    private static void printDailyBudget(SimpleTracker tracker) {
+        System.out.println("\n  Daily budget:");
+        PLATFORM_LIMITS.entrySet().stream()
+            .sorted(Map.Entry.comparingByKey())
+            .forEach(e -> {
+                int used = tracker.countToday(e.getKey());
+                int max  = e.getValue().dailyMax();
+                String bar = "[" + "#".repeat(used) + ".".repeat(Math.max(0, max - used)) + "]";
+                System.out.printf("    %-12s %s %d/%d%n", e.getKey(), bar, used, max);
+            });
+        System.out.println();
+    }
+
+    // ── Upload tracker ────────────────────────────────────────────────────
+    static class SimpleTracker {
+        private final Path       logFile;
+        private final ObjectMapper mapper;
+        private ObjectNode       log;
+        private final String     today = LocalDate.now().toString();
+
+        SimpleTracker(Path logFile, ObjectMapper mapper) throws Exception {
+            this.logFile = logFile;
+            this.mapper  = mapper;
+            Files.createDirectories(logFile.getParent());
+            this.log = Files.exists(logFile)
+                    ? (ObjectNode) mapper.readTree(logFile.toFile())
+                    : mapper.createObjectNode();
+            if (!log.has("uploads"))  log.set("uploads",  mapper.createObjectNode());
+            if (!log.has("daily"))    log.set("daily",    mapper.createObjectNode());
+            if (!log.has("failures")) log.set("failures", mapper.createObjectNode());
+        }
+
+        boolean isUploaded(String videoFile, String platform) {
+            JsonNode uploads = log.path("uploads").path(videoFile);
+            if (!uploads.isArray()) return false;
+            for (JsonNode n : uploads) {
+                if (n.isTextual() && n.asText().equals(platform)) return true;
+                if (n.isObject() && platform.equals(n.path("platform").asText())) return true;
+            }
+            return false;
+        }
+
+        int countToday(String platform) {
+            return log.path("daily").path(today).path(platform).asInt(0);
+        }
+
+        void markFailed(String videoFile, String platform, String title, String error) throws Exception {
+            if (!log.has("failures")) log.set("failures", mapper.createObjectNode());
+            ObjectNode failures = (ObjectNode) log.get("failures");
+            if (!failures.has(videoFile)) failures.set(videoFile, mapper.createArrayNode());
+            ObjectNode entry = mapper.createObjectNode();
+            entry.put("platform", platform);
+            entry.put("failedAt", java.time.Instant.now().toString());
+            entry.put("title",    title != null ? title : "");
+            entry.put("error",    error != null ? error : "unknown");
+            ((ArrayNode) failures.get(videoFile)).add(entry);
+            mapper.writerWithDefaultPrettyPrinter().writeValue(logFile.toFile(), log);
+        }
+
+        void markUploaded(String videoFile, String platform, String title, String description, String hashtags, String url) throws Exception {
+            ObjectNode uploads = (ObjectNode) log.get("uploads");
+            if (!uploads.has(videoFile)) uploads.set(videoFile, mapper.createArrayNode());
+            ObjectNode entry = mapper.createObjectNode();
+            entry.put("platform",    platform);
+            entry.put("uploadedAt",  java.time.Instant.now().toString());
+            entry.put("url",         url         != null ? url         : "");
+            entry.put("title",       title       != null ? title       : "");
+            entry.put("description", description != null ? description : "");
+            entry.put("hashtags",    hashtags    != null ? hashtags    : "");
+            ((ArrayNode) uploads.get(videoFile)).add(entry);
+
+            ObjectNode daily = (ObjectNode) log.get("daily");
+            if (!daily.has(today)) daily.set(today, mapper.createObjectNode());
+            ObjectNode dayNode = (ObjectNode) daily.get(today);
+            dayNode.put(platform, dayNode.path(platform).asInt(0) + 1);
+
+            mapper.writerWithDefaultPrettyPrinter().writeValue(logFile.toFile(), log);
+        }
+    }
+}
