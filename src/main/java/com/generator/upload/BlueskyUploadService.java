@@ -134,7 +134,7 @@ public class BlueskyUploadService {
         throw new RuntimeException("Video processing timed out");
     }
 
-    private String createPost(String accessToken, String pdsUrl, String did, JsonNode blob, String title, String description) throws Exception {
+    private String createPost(String accessToken, String pdsUrl, String did, JsonNode blob, String title, String description, String hashtags) throws Exception {
         ObjectNode embed = mapper.createObjectNode();
         embed.put("$type", "app.bsky.embed.video");
         embed.set("video", blob);
@@ -143,7 +143,8 @@ public class BlueskyUploadService {
         aspectRatio.put("height", 1920);
         embed.set("aspectRatio", aspectRatio);
 
-        String text = title + "\n\n" + description + "\n\n#facts #didyouknow #fyp";
+        String tagLine = (hashtags != null && !hashtags.isBlank()) ? hashtags : "#fyp";
+        String text = title + "\n\n" + description + "\n\n" + tagLine;
         if (text.length() > 300) text = text.substring(0, 297) + "...";
 
         ObjectNode record = mapper.createObjectNode();
@@ -174,7 +175,7 @@ public class BlueskyUploadService {
         }
     }
 
-    public String upload(Path videoPath, String title, String description) throws Exception {
+    public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
         System.out.println("Uploading to Bluesky...");
 
         JsonNode session = createSession();
@@ -188,7 +189,7 @@ public class BlueskyUploadService {
         JsonNode blob = uploadVideo(serviceToken, accessToken, did, reencoded);
         System.out.println("[Bluesky] Video processed and ready");
 
-        String postUrl = createPost(accessToken, pdsUrl, did, blob, title, description);
+        String postUrl = createPost(accessToken, pdsUrl, did, blob, title, description, hashtags);
         System.out.println("Uploaded to Bluesky! " + postUrl);
         return postUrl;
     }

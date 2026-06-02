@@ -84,8 +84,8 @@ public class OrchestratorMain {
         uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
         uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
         uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
-        uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d));
-        uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d));
+        uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d, h));
+        uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d, h));
 
         // Platforms explicitly requested by the dashboard manual run selector
         Set<String> forcePlatforms = new LinkedHashSet<>();

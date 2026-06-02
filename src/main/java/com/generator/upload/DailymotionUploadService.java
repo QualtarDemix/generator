@@ -133,12 +133,13 @@ public class DailymotionUploadService {
         }
     }
 
-    private String createVideo(String accessToken, String fileUrl, String title, String description) throws Exception {
+    private String createVideo(String accessToken, String fileUrl, String title, String description, String hashtags) throws Exception {
+        String tags = hashtags == null ? "" : hashtags.replaceAll("#", "").replaceAll("\\s+", ",");
         RequestBody body = new FormBody.Builder()
             .add("url", fileUrl)
             .add("title", title)
-            .add("description", description + "\n\n#shorts #facts #didyouknow #fyp")
-            .add("tags", "facts,didyouknow,shorts,viral")
+            .add("description", description + "\n\n" + (hashtags != null ? hashtags : ""))
+            .add("tags", tags.isEmpty() ? "facts,viral" : tags)
             .add("channel", "fun")
             .add("published", "true")
             .add("private", "false")
@@ -164,7 +165,7 @@ public class DailymotionUploadService {
         }
     }
 
-    public String upload(Path videoPath, String title, String description) throws Exception {
+    public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
         System.out.println("[Dailymotion] Starting upload...");
 
         String accessToken = getAccessToken();
@@ -176,6 +177,6 @@ public class DailymotionUploadService {
         String fileUrl = uploadFile(uploadUrl, videoPath);
         System.out.println("[Dailymotion] File uploaded, creating video entry...");
 
-        return createVideo(accessToken, fileUrl, title, description);
+        return createVideo(accessToken, fileUrl, title, description, hashtags);
     }
 }

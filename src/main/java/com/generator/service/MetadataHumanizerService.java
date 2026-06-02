@@ -6,6 +6,7 @@ import com.generator.config.AppConfig;
 import okhttp3.*;
 
 import java.util.List;
+import java.util.Random;
 
 public class MetadataHumanizerService {
 
@@ -29,9 +30,30 @@ public class MetadataHumanizerService {
         }
     }
 
+    private static final String[][] DESCRIPTION_STYLES = {
+        // {style instruction, hashtag placement}
+        {"Write 2-3 short punchy sentences. React first, explain second.", "end"},
+        {"Open with a rhetorical question, then give your take in 1-2 sentences.", "end"},
+        {"Write it like a voice note transcript — run-on, casual, real.", "inline"},
+        {"One-liner reaction followed by one sentence of context. Keep it under 60 words.", "end"},
+        {"Start mid-thought as if continuing a conversation. Use 'so' or 'anyway' or 'ok but'.", "inline"},
+        {"Write exactly 3 sentences: shock → detail → personal opinion.", "end"},
+        {"Use all lowercase. Short fragments. Stream of consciousness.", "end"},
+        {"React like you just showed this to someone in person. Max 2 sentences.", "inline"},
+        {"Ask a genuine question at the end after your 1-2 sentence reaction.", "end"},
+        {"Write like a reddit comment — a bit dry, slightly sarcastic, self-aware.", "end"},
+    };
+
     private HumanizedMeta callGroq(String title, String desc,
                                     List<String> tags, String trendingHashtags) throws Exception {
         String tagHint = tags.isEmpty() ? "none" : String.join(", ", tags);
+
+        String[] style = DESCRIPTION_STYLES[new Random().nextInt(DESCRIPTION_STYLES.length)];
+        String styleInstruction = style[0];
+        String hashtagPlacement = style[1];
+        String hashtagNote = hashtagPlacement.equals("inline")
+            ? "Weave 2-3 of the most relevant hashtags naturally at the end of sentences or after key words inside the description text itself. Put the rest in the hashtags field."
+            : "Keep all hashtags out of the description — put them in the hashtags field only.";
 
         String prompt = """
             Rewrite this video's title, caption, and hashtags so it sounds like a REAL PERSON casually sharing a video they found — not a brand, bot, or marketer.
@@ -47,11 +69,10 @@ public class MetadataHumanizerService {
             - Can start with a lowercase word for authenticity
             - Occasional rhetorical question works well
 
-            Rules for the description (2-4 sentences):
-            - Sounds like a real person explaining why they're sharing it
-            - Use casual language, personal reaction words (omg, bro, wait, ngl, literally, ok but)
-            - One personal observation about the content
+            Rules for the description — use THIS specific style for this video:
+            %s
             - DO NOT say "check this out" or "follow for more"
+            - %s
 
             Rules for hashtags (pick 5-8 relevant ones, as a single space-separated string with # prefix):
             - Mix 2-3 from original tags (if relevant)
@@ -60,7 +81,8 @@ public class MetadataHumanizerService {
 
             Respond ONLY in this exact JSON, nothing else:
             {"title": "...", "description": "...", "hashtags": "..."}
-            """.formatted(title, desc != null ? desc : title, tagHint, trendingHashtags);
+            """.formatted(title, desc != null ? desc : title, tagHint, trendingHashtags,
+                          styleInstruction, hashtagNote);
 
         String body = mapper.writeValueAsString(mapper.createObjectNode()
             .put("model", AppConfig.GROQ_MODEL)
