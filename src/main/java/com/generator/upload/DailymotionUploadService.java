@@ -25,10 +25,37 @@ public class DailymotionUploadService {
         this.mapper = mapper;
     }
 
+    private String refreshToken(File tokenFile, String refreshToken) throws Exception {
+        RequestBody body = new FormBody.Builder()
+                .add("grant_type", "refresh_token")
+                .add("client_id", AppConfig.DAILYMOTION_API_KEY)
+                .add("client_secret", AppConfig.DAILYMOTION_API_SECRET)
+                .add("refresh_token", refreshToken)
+                .build();
+        Request request = new Request.Builder().url(AUTH_URL).post(body).build();
+        try (Response response = client.newCall(request).execute()) {
+            String raw = response.body().string();
+            JsonNode json = mapper.readTree(raw);
+            if (json.has("error") || !json.has("access_token"))
+                throw new RuntimeException("Token refresh failed: " + raw);
+            mapper.writeValue(tokenFile, json);
+            System.out.println("Dailymotion token refreshed.");
+            return json.get("access_token").asText();
+        }
+    }
+
     private String getAccessToken() throws Exception {
         File tokenFile = new File(AppConfig.DAILYMOTION_TOKEN);
         if (tokenFile.exists()) {
             JsonNode saved = mapper.readTree(tokenFile);
+            String rt = saved.path("refresh_token").asText(null);
+            if (rt != null && !rt.isEmpty()) {
+                try {
+                    return refreshToken(tokenFile, rt);
+                } catch (Exception e) {
+                    System.out.println("Dailymotion token refresh failed (" + e.getMessage() + "), trying saved token.");
+                }
+            }
             System.out.println("Using saved Dailymotion token");
             return saved.get("access_token").asText();
         }

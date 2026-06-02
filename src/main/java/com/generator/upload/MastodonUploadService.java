@@ -21,7 +21,12 @@ public class MastodonUploadService {
         this.mapper = mapper;
     }
 
+    private static final long MAX_UPLOAD_BYTES = 95L * 1024 * 1024; // Mastodon limit is 99 MB
+
     public String upload(Path videoPath, String title, String description, String hashtags) throws Exception {
+        long fileSize = videoPath.toFile().length();
+        if (fileSize > MAX_UPLOAD_BYTES)
+            throw new RuntimeException("Video too large for Mastodon (" + fileSize / 1024 / 1024 + " MB > 95 MB limit) — skipping");
         System.out.println("Uploading to Mastodon...");
 
         RequestBody mediaBody = new MultipartBody.Builder()
@@ -51,7 +56,7 @@ public class MastodonUploadService {
         try (Response r = ipv4Client.newCall(mediaReq).execute()) {
             String raw = r.body().string();
             System.out.println("[Mastodon] Media upload response: " + raw.substring(0, Math.min(200, raw.length())));
-            if (raw.startsWith("<")) throw new RuntimeException("Mastodon returned HTML (rate limit or auth error): HTTP " + r.code());
+            if (raw.trim().startsWith("<")) throw new RuntimeException("Mastodon returned HTML (rate limit or auth error): HTTP " + r.code());
             JsonNode json = mapper.readTree(raw);
             if (json.has("error")) throw new RuntimeException("Media upload failed: " + json.get("error"));
             mediaId = json.get("id").asText();
@@ -65,7 +70,9 @@ public class MastodonUploadService {
                 .addHeader("Authorization", "Bearer " + ACCESS_TOKEN)
                 .get().build();
             try (Response r = ipv4Client.newCall(checkReq).execute()) {
-                JsonNode j = mapper.readTree(r.body().string());
+                String raw = r.body().string();
+                if (raw.trim().startsWith("<")) throw new RuntimeException("Mastodon returned HTML during media polling (rate limit?): HTTP " + r.code());
+                JsonNode j = mapper.readTree(raw);
                 if (!j.path("url").isNull() && !j.path("url").asText("").isEmpty()) {
                     System.out.println("Mastodon media ready.");
                     break;
@@ -90,7 +97,7 @@ public class MastodonUploadService {
 
         try (Response r = ipv4Client.newCall(statusReq).execute()) {
             String raw = r.body().string();
-            if (raw.startsWith("<")) throw new RuntimeException("Mastodon returned HTML on status post: HTTP " + r.code());
+            if (raw.trim().startsWith("<")) throw new RuntimeException("Mastodon returned HTML on status post: HTTP " + r.code());
             JsonNode json = mapper.readTree(raw);
             if (json.has("error")) throw new RuntimeException("Status post failed: " + json.get("error"));
             String url = json.get("url").asText();

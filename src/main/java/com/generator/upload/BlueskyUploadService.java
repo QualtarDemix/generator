@@ -44,6 +44,22 @@ public class BlueskyUploadService {
 
     private static final long MAX_UPLOAD_BYTES = 90L * 1024 * 1024; // Bluesky hard limit ~100 MB
 
+    private int[] getVideoDimensions(File videoFile) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0", videoFile.getAbsolutePath());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            p.waitFor();
+            String[] parts = out.split(",");
+            if (parts.length == 2) return new int[]{Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim())};
+        } catch (Exception ignored) {}
+        return new int[]{1080, 1920}; // default portrait fallback
+    }
+
     private File reencodeVideo(Path videoPath) throws Exception {
         File out = File.createTempFile("bluesky-", ".mp4");
         out.deleteOnExit();
@@ -81,8 +97,11 @@ public class BlueskyUploadService {
             .get()
             .build();
         try (Response response = client.newCall(request).execute()) {
-            JsonNode json = mapper.readTree(response.body().string());
-            return json.get("token").asText();
+            String raw = response.body().string();
+            JsonNode json = mapper.readTree(raw);
+            JsonNode tokenNode = json.get("token");
+            if (tokenNode == null) throw new RuntimeException("No token in service auth response: " + raw);
+            return tokenNode.asText();
         }
     }
 
@@ -103,10 +122,10 @@ public class BlueskyUploadService {
         try (Response response = uploadClient.newCall(uploadRequest).execute()) {
             String raw = response.body().string();
             System.out.println("[Bluesky] Video upload response: " + raw.substring(0, Math.min(200, raw.length())));
-            if (raw.startsWith("<") || !response.isSuccessful())
-                throw new RuntimeException("Video upload failed (HTTP " + response.code() + ") — server returned non-JSON");
+            if (raw.startsWith("<"))
+                throw new RuntimeException("Video upload failed (HTTP " + response.code() + ") — HTML response (server error or rate limit)");
             JsonNode json = mapper.readTree(raw);
-            if (json.has("error")) throw new RuntimeException("Video upload failed: " + json.get("error").asText());
+            if (json.has("error")) throw new RuntimeException("Video upload failed (HTTP " + response.code() + "): " + json.path("error").asText() + " — " + json.path("message").asText(""));
             jobId = json.get("jobId").asText();
         }
 
@@ -134,13 +153,13 @@ public class BlueskyUploadService {
         throw new RuntimeException("Video processing timed out");
     }
 
-    private String createPost(String accessToken, String pdsUrl, String did, JsonNode blob, String title, String description, String hashtags) throws Exception {
+    private String createPost(String accessToken, String pdsUrl, String did, JsonNode blob, int width, int height, String title, String description, String hashtags) throws Exception {
         ObjectNode embed = mapper.createObjectNode();
         embed.put("$type", "app.bsky.embed.video");
         embed.set("video", blob);
         ObjectNode aspectRatio = mapper.createObjectNode();
-        aspectRatio.put("width", 1080);
-        aspectRatio.put("height", 1920);
+        aspectRatio.put("width", width);
+        aspectRatio.put("height", height);
         embed.set("aspectRatio", aspectRatio);
 
         String tagLine = (hashtags != null && !hashtags.isBlank()) ? hashtags : "#fyp";
@@ -184,12 +203,14 @@ public class BlueskyUploadService {
         String pdsUrl = session.get("didDoc").get("service").get(0).get("serviceEndpoint").asText();
         System.out.println("[Bluesky] Authenticated as: " + session.get("handle").asText() + " PDS: " + pdsUrl);
 
-        String serviceToken = getServiceToken(pdsUrl, accessToken);
         File reencoded = reencodeVideo(videoPath);
+        int[] dims = getVideoDimensions(reencoded);
+        // Get service token AFTER re-encoding — it's short-lived and would expire during long encodes
+        String serviceToken = getServiceToken(pdsUrl, accessToken);
         JsonNode blob = uploadVideo(serviceToken, accessToken, did, reencoded);
         System.out.println("[Bluesky] Video processed and ready");
 
-        String postUrl = createPost(accessToken, pdsUrl, did, blob, title, description, hashtags);
+        String postUrl = createPost(accessToken, pdsUrl, did, blob, dims[0], dims[1], title, description, hashtags);
         System.out.println("Uploaded to Bluesky! " + postUrl);
         return postUrl;
     }
