@@ -119,12 +119,16 @@ public class BlueskyUploadService {
                 .get()
                 .build();
             try (Response response = client.newCall(statusRequest).execute()) {
-                JsonNode status = mapper.readTree(response.body().string());
+                String raw = response.body().string();
+                JsonNode status = mapper.readTree(raw);
                 String state = status.path("jobStatus").path("state").asText();
                 System.out.println("[Bluesky] State: " + state);
                 if ("JOB_STATE_COMPLETED".equals(state)) return status.path("jobStatus").path("blob");
-                if ("JOB_STATE_FAILED".equals(state))
-                    throw new RuntimeException("Video processing failed: " + status.path("jobStatus").path("error").asText());
+                if ("JOB_STATE_FAILED".equals(state)) {
+                    String err = status.path("jobStatus").path("error").asText("unknown");
+                    String msg = status.path("jobStatus").path("message").asText("");
+                    throw new RuntimeException("Video processing failed: " + err + (msg.isEmpty() ? "" : " — " + msg));
+                }
             }
         }
         throw new RuntimeException("Video processing timed out");

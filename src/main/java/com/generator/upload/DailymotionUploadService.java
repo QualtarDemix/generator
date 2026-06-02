@@ -99,8 +99,12 @@ public class DailymotionUploadService {
             .build();
 
         try (Response response = client.newCall(request).execute()) {
-            JsonNode json = mapper.readTree(response.body().string());
-            return json.get("upload_url").asText();
+            String raw = response.body().string();
+            JsonNode json = mapper.readTree(raw);
+            JsonNode urlNode = json.get("upload_url");
+            if (urlNode == null)
+                throw new RuntimeException("No upload_url in response (HTTP " + response.code() + "): " + raw);
+            return urlNode.asText();
         }
     }
 
@@ -120,8 +124,12 @@ public class DailymotionUploadService {
         System.out.println("[Dailymotion] Uploading file...");
 
         try (Response response = client.newCall(request).execute()) {
-            JsonNode json = mapper.readTree(response.body().string());
-            return json.get("url").asText();
+            String raw = response.body().string();
+            JsonNode json = mapper.readTree(raw);
+            JsonNode urlNode = json.get("url");
+            if (urlNode == null)
+                throw new RuntimeException("No url in file upload response: " + raw);
+            return urlNode.asText();
         }
     }
 
@@ -146,7 +154,10 @@ public class DailymotionUploadService {
             String rawResponse = response.body().string();
             System.out.println("[Dailymotion] Create video response: " + rawResponse);
             JsonNode json = mapper.readTree(rawResponse);
-            String videoId = json.get("id").asText();
+            JsonNode idNode = json.get("id");
+            if (idNode == null)
+                throw new RuntimeException("No id in create video response: " + rawResponse);
+            String videoId = idNode.asText();
             String url = "https://www.dailymotion.com/video/" + videoId;
             System.out.println("Uploaded to Dailymotion! " + url);
             return url;

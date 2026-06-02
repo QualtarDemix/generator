@@ -105,6 +105,9 @@ public class OrchestratorMain {
 
         Map<String, Integer> runCounts = new HashMap<>();
         int totalUploaded = 0;
+        // per-platform tracking for final summary: platform -> list of "title" or "title: error"
+        Map<String, List<String>> runSuccesses = new LinkedHashMap<>();
+        Map<String, List<String>> runFailures  = new LinkedHashMap<>();
 
         for (String source : List.of("bluesky", "dailymotion")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
@@ -197,11 +200,14 @@ public class OrchestratorMain {
                         String url = uploaders.get(platform).upload(videoPath, meta.title(), meta.description(), meta.hashtags());
                         tracker.markUploaded(downloadedFile, platform, meta.title(), meta.description(), meta.hashtags(), url);
                         runCounts.merge(platform, 1, Integer::sum);
+                        runSuccesses.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title());
                         System.out.println("  [OK]   " + platform + " -> " + url);
                         totalUploaded++;
                     } catch (Exception e) {
-                        System.out.println("  [FAIL] " + platform + ": " + e.getMessage());
-                        try { tracker.markFailed(downloadedFile, platform, meta.title(), e.getMessage()); } catch (Exception ignored) {}
+                        String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                        runFailures.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title() + " — " + errMsg);
+                        System.out.println("  [FAIL] " + platform + ": " + errMsg);
+                        try { tracker.markFailed(downloadedFile, platform, meta.title(), errMsg); } catch (Exception ignored) {}
                     }
 
                     PlatformConfig cfg = PLATFORM_LIMITS.get(platform);
@@ -214,6 +220,27 @@ public class OrchestratorMain {
 
         System.out.println("\n" + "=".repeat(60));
         System.out.println("  Done. Total uploads this run: " + totalUploaded);
+
+        // Per-platform summary
+        Set<String> allPlatforms = new LinkedHashSet<>();
+        allPlatforms.addAll(runSuccesses.keySet());
+        allPlatforms.addAll(runFailures.keySet());
+        if (!allPlatforms.isEmpty()) {
+            System.out.println("\n  This run:");
+            for (String p : allPlatforms) {
+                List<String> ok  = runSuccesses.getOrDefault(p, List.of());
+                List<String> bad = runFailures.getOrDefault(p, List.of());
+                if (!ok.isEmpty()) {
+                    for (String title : ok)
+                        System.out.printf("    [OK]   %-16s %s%n", p, title);
+                }
+                if (!bad.isEmpty()) {
+                    for (String entry : bad)
+                        System.out.printf("    [FAIL] %-16s %s%n", p, entry);
+                }
+            }
+        }
+
         printDailyBudget(tracker);
         System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
         System.out.println("=".repeat(60));
