@@ -157,7 +157,12 @@ public class DashboardMain {
                         u.put("title",       item.path("title").asText(""));
                         u.put("description", item.path("description").asText(""));
                         u.put("hashtags",    item.path("hashtags").asText(""));
-                        byDate.computeIfAbsent(at.length()>=10?at.substring(0,10):"unknown", k->new ArrayList<>()).add(u);
+                        // Use local date (not UTC substring) so Today tab matches local clock
+                        String localDate = "unknown";
+                        try { localDate = java.time.Instant.parse(at)
+                                .atZone(java.time.ZoneId.systemDefault())
+                                .toLocalDate().toString(); } catch (Exception ignored) {}
+                        byDate.computeIfAbsent(localDate, k->new ArrayList<>()).add(u);
                     }
                 }
             });
@@ -674,7 +679,7 @@ function render(){
 
 // ── TODAY ────────────────────────────────────────────────────────────────────
 function renderToday(){
-  const today=new Date().toISOString().substring(0,10);
+  const today=new Date().toLocaleDateString('en-CA');
   const todayGroup=D.uploads.find(g=>g.date===today);
   const todayUploads=todayGroup?todayGroup.uploads:[];
 
@@ -725,7 +730,7 @@ function renderToday(){
 }
 
 // ── HISTORY ──────────────────────────────────────────────────────────────────
-function isoDate(iso){if(!iso)return'unknown';try{return new Date(iso).toISOString().substring(0,10);}catch{return iso.substring?iso.substring(0,10):'unknown';}}
+function isoDate(iso){if(!iso)return'unknown';try{return new Date(iso).toLocaleDateString('en-CA');}catch{return iso.substring?iso.substring(0,10):'unknown';}}
 
 function renderHistory(){
   // Sidebar: platform filter (only affects uploads section)
