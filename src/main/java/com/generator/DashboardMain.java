@@ -672,12 +672,13 @@ function updateProgress(){
     const okPct=Math.min(100,Math.round(ok/lim*100));
     const failPct=Math.min(100-okPct,Math.round(bad/lim*100));
     const c=pc(p);
-    const full=ok>=lim;
-    // Colors: green = ok, red = fail, yellow = budget reached
-    const barOkColor=full?'#e3b341':'#3fb950';
-    const cardStyle=bad>0&&!full?'border-color:#f8514933':full?'border-color:#e3b34133':'';
+    const exact=ok===lim;
+    const over=ok>lim;
+    // Colors: green = under budget, blue = exact budget, yellow = over budget, red = failures
+    const barOkColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
+    const cardStyle=bad>0&&!exact&&!over?'border-color:#f8514933':exact?'border-color:#388bfd44':over?'border-color:#e3b34133':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
-    const labelColor=full?'#e3b341':bad>0?'#f85149':'#8b949e';
+    const labelColor=over?'#e3b341':exact?'#388bfd':bad>0?'#f85149':'#8b949e';
     return`<div class="plat-progress" style="${cardStyle}">
   <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
   <div class="bar-bg"><div style="height:100%;width:${okPct}%;background:${barOkColor};transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
