@@ -669,19 +669,22 @@ function updateProgress(){
     const lim=limits[p]||1;
     const ok=counts[p]||0;
     const bad=fails[p]||0;
-    const okPct=Math.min(100,Math.round(ok/lim*100));
-    const failPct=Math.min(100-okPct,Math.round(bad/lim*100));
-    const c=pc(p);
     const exact=ok===lim;
     const over=ok>lim;
-    // Colors: green = under budget, blue = exact budget, yellow = over budget, red = failures
-    const barOkColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
-    const cardStyle=bad>0&&!exact&&!over?'border-color:#f8514933':exact?'border-color:#388bfd44':over?'border-color:#e3b34133':'';
+    // Scale all segments against max(ok+bad, lim) so red always shows even when quota is full/over
+    const scale=Math.max(ok+bad,lim);
+    const successPct=Math.round(Math.min(ok,lim)/scale*100);
+    const overPct=Math.round(Math.max(0,ok-lim)/scale*100);
+    const failPct=Math.round(bad/scale*100);
+    const c=pc(p);
+    const successColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
+    // Red border wins over amber/blue when failures exist
+    const cardStyle=bad>0?'border-color:#f8514933':over?'border-color:#e3b34133':exact?'border-color:#388bfd44':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
     const labelColor=over?'#e3b341':exact?'#388bfd':bad>0?'#f85149':'#8b949e';
     return`<div class="plat-progress" style="${cardStyle}">
   <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
-  <div class="bar-bg"><div style="height:100%;width:${okPct}%;background:${barOkColor};transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
+  <div class="bar-bg"><div style="height:100%;width:${successPct}%;background:${successColor};transition:width .3s"></div><div style="height:100%;width:${overPct}%;background:#b08800;transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
 </div>`;
   }
 
