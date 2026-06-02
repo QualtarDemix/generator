@@ -87,6 +87,17 @@ public class OrchestratorMain {
         uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d));
         uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d));
 
+        // Platforms explicitly requested by the dashboard manual run selector
+        Set<String> forcePlatforms = new LinkedHashSet<>();
+        String tprop = System.getProperty("target.platforms", "").trim();
+        if (!tprop.isEmpty()) {
+            for (String p : tprop.split(",")) {
+                String pt = p.trim();
+                if (!pt.isEmpty() && uploaders.containsKey(pt)) forcePlatforms.add(pt);
+            }
+            System.out.println("  Forced platforms: " + forcePlatforms);
+        }
+
         printDailyBudget(tracker);
 
         String trendingHashtags = trending.getTrendingHashtags();
@@ -149,12 +160,32 @@ public class OrchestratorMain {
                     return runCounts.getOrDefault(p, 0) >= cfg.perRunMax();
                 });
 
+                // Forced platforms: re-add if eligible (within daily budget, not same source, not already uploaded)
+                // They go to the front so they're attempted first
+                if (!forcePlatforms.isEmpty()) {
+                    List<String> extra = new ArrayList<>();
+                    for (String fp : forcePlatforms) {
+                        if (!candidates.contains(fp) && !fp.equals(source)
+                                && !tracker.isUploaded(downloadedFile, fp)) {
+                            PlatformConfig cfg = PLATFORM_LIMITS.get(fp);
+                            if (cfg == null || tracker.countToday(fp) < cfg.dailyMax()) {
+                                extra.add(fp);
+                            }
+                        }
+                    }
+                    candidates.addAll(0, extra);
+                }
+
                 if (candidates.isEmpty()) {
                     System.out.println("  No available platforms (all capped or uploaded), skipping.");
                     continue;
                 }
 
-                Collections.shuffle(candidates, rnd);
+                // Shuffle, but keep forced platforms at the front
+                List<String> forced = candidates.stream().filter(forcePlatforms::contains).toList();
+                List<String> rest   = candidates.stream().filter(p -> !forcePlatforms.contains(p)).collect(java.util.stream.Collectors.toList());
+                Collections.shuffle(rest, rnd);
+                candidates.clear(); candidates.addAll(forced); candidates.addAll(rest);
                 System.out.println("  Platforms available: " + candidates);
 
                 for (String platform : candidates) {

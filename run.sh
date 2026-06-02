@@ -63,7 +63,9 @@ upload() {
     fi
     MANUAL_FLAG=""
     [ "$IS_MANUAL" = true ] && MANUAL_FLAG="-Dmanual=true"
-    $JAVA $MANUAL_FLAG -cp "$JAR" com.generator.OrchestratorMain
+    TARGET_FLAG=""
+    [ -n "${TARGET_PLATFORMS:-}" ] && TARGET_FLAG="-Dtarget.platforms=${TARGET_PLATFORMS}"
+    $JAVA $MANUAL_FLAG $TARGET_FLAG -cp "$JAR" com.generator.OrchestratorMain
 }
 
 case "$MODE" in

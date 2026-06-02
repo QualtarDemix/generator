@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # smart_run.sh — runs the pipeline intelligently
-# - Max 3 runs/day, min 3h between runs, only 8am–10pm
+# - Runs whenever platform budgets remain; min 3h gap between scheduled runs; only 8am–10pm
+# - Manual runs (TTY or FORCE=1) always execute regardless of time/gap
 # - Every line timestamped, shown in terminal AND saved to log
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_FILE="$SCRIPT_DIR/media/.run_state"
+LOCK_FILE="$SCRIPT_DIR/media/.run_lock"
 LOG_FILE="$SCRIPT_DIR/media/smart_run.log"
 
-MAX_RUNS=3
 MIN_GAP_HOURS=3
 START_HOUR=8
 END_HOUR=22
 
 mkdir -p "$SCRIPT_DIR/media"
+
+# Clean up lock file on exit
+trap "rm -f '$LOCK_FILE'" EXIT
 
 now=$(date +%s)
 today=$(date +%Y-%m-%d)
@@ -27,7 +31,7 @@ else
     last_date=""; runs_today=0; last_ts=0
 fi
 
-# Reset if new day
+# Reset counter on new day
 if [ "$last_date" != "$today" ]; then
     runs_today=0; last_ts=0
 fi
@@ -35,6 +39,21 @@ fi
 # Timestamped log — goes to terminal AND file
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+# Budget-full check — skip if every platform has reached its daily limit
+all_budgets_full() {
+    python3 -c "
+import json, datetime, sys
+try:
+    today = datetime.date.today().isoformat()
+    log = json.load(open('$SCRIPT_DIR/media/upload_log.json'))
+    counts = log.get('daily', {}).get(today, {})
+    limits = {'youtube-short':3,'youtube-video':2,'instagram-reel':3,'facebook-reel':3,'facebook-video':2,'dailymotion':12,'bluesky':25,'mastodon':15}
+    print('true' if all(counts.get(p,0) >= lim for p,lim in limits.items()) else 'false')
+except:
+    print('false')
+" 2>/dev/null
 }
 
 # Detect manual vs automated run (TTY = manual terminal, or FORCE=1 from dashboard)
@@ -50,12 +69,12 @@ fi
 # --- Checks (automated only) ---
 if [ "$MANUAL" = false ]; then
     if [ "$hour" -lt "$START_HOUR" ] || [ "$hour" -ge "$END_HOUR" ]; then
-        log "⏰ Outside time window (${START_HOUR}:00–${END_HOUR}:00), skipping."
+        log "⏰ Outside active window (${START_HOUR}:00–${END_HOUR}:00), skipping."
         exit 0
     fi
 
-    if [ "$runs_today" -ge "$MAX_RUNS" ]; then
-        log "🚫 Daily limit reached ($runs_today/$MAX_RUNS), skipping."
+    if [ "$(all_budgets_full)" = "true" ]; then
+        log "✅ All platform budgets filled for today — skipping."
         exit 0
     fi
 
@@ -67,20 +86,22 @@ if [ "$MANUAL" = false ]; then
 fi
 
 # --- Run ---
-# Only scheduled (automated) runs count against the daily cap
+# Only scheduled runs increment the counter (for display); manual runs don't
 if [ "$MANUAL" = true ]; then
-    new_runs=$runs_today  # manual runs don't consume quota
+    new_runs=$runs_today
     run_label="manual"
+    echo "manual" > "$LOCK_FILE"
 else
     new_runs=$(( runs_today + 1 ))
-    run_label="$new_runs/$MAX_RUNS"
+    run_label="scheduled run $new_runs today"
+    echo "scheduled" > "$LOCK_FILE"
 fi
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-log "🚀 Starting run ($run_label) for today ($today)"
+log "🚀 Starting $run_label ($today)"
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-# Save state before running (timestamp always updated; run count only for scheduled)
+# Save state (timestamp always updated; run count only for scheduled)
 printf "%s\n%s\n%s\n" "$today" "$new_runs" "$now" > "$STATE_FILE"
 
 cd "$SCRIPT_DIR"
@@ -103,9 +124,9 @@ exit_code=${PIPESTATUS[0]}
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ $exit_code -eq 0 ]; then
-    log "✅ Run ($run_label) complete."
+    log "✅ Done — $run_label complete."
 else
-    log "⚠️  Run ($run_label) finished with exit code $exit_code."
+    log "⚠️  $run_label finished with exit code $exit_code."
 fi
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 

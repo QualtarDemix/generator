@@ -41,7 +41,12 @@ public class DashboardMain {
         server.createContext("/api/cron/status",ex -> serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)));
         server.createContext("/api/cron/start", ex -> { cronStart();  serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)); });
         server.createContext("/api/cron/stop",  ex -> { cronStop();   serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)); });
-        server.createContext("/api/run",        ex -> serve(ex, "application/json", runNow().getBytes(StandardCharsets.UTF_8)));
+        server.createContext("/api/run",        ex -> {
+            String q = ex.getRequestURI().getQuery();
+            String plats = "";
+            if (q != null) for (String kv : q.split("&")) if (kv.startsWith("platforms=")) plats = kv.substring("platforms=".length());
+            serve(ex, "application/json", runNow(plats).getBytes(StandardCharsets.UTF_8));
+        });
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
         if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI.create("http://localhost:" + PORT));
@@ -123,11 +128,18 @@ public class DashboardMain {
                     lastRunTs = Long.parseLong(lines.get(2).trim());
                 }
             }
-            result.put("lastRunTs",    lastRunTs);
-            result.put("runsToday",    runsToday);
-            result.put("maxRuns",      3);
-            result.put("minGapHours",  3);
-            result.put("nextRunTs",    lastRunTs > 0 ? lastRunTs + 3 * 3600 : 0);
+            // Detect active run from lock file
+            String runState = "idle";
+            Path lockPath = Path.of("./media/.run_lock");
+            if (Files.exists(lockPath)) {
+                try { runState = "running-" + Files.readString(lockPath).trim(); } catch (Exception ignored) { runState = "running"; }
+            }
+
+            result.put("lastRunTs",   lastRunTs);
+            result.put("runsToday",   runsToday);
+            result.put("minGapHours", 3);
+            result.put("nextRunTs",   lastRunTs > 0 ? lastRunTs + 3 * 3600 : 0);
+            result.put("runState",    runState);
 
             return m.writeValueAsString(result);
         } catch (Exception e) { return "{}"; }
@@ -334,13 +346,14 @@ public class DashboardMain {
         } catch (Exception ignored) {}
     }
 
-    private static String runNow() {
+    private static String runNow(String platforms) {
         try {
             Path script = Path.of("./smart_run.sh").toAbsolutePath();
             ProcessBuilder pb = new ProcessBuilder("/bin/bash", script.toString());
             pb.environment().put("FORCE", "1");
+            if (platforms != null && !platforms.isEmpty())
+                pb.environment().put("TARGET_PLATFORMS", java.net.URLDecoder.decode(platforms, StandardCharsets.UTF_8));
             pb.directory(script.getParent().toFile());
-            // smart_run.sh already writes to the log via tee — don't redirect here or every line doubles
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             pb.redirectErrorStream(true);
             pb.start();
@@ -396,6 +409,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .run-dot{width:8px;height:8px;border-radius:50%;background:#3fb950;display:inline-block;margin-right:6px;animation:pulse 2s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
 .run-dot.idle{background:#8b949e;animation:none}
+/* Platform selector */
+.plat-select-bar{background:#0d1117;border-bottom:1px solid #21262d;padding:6px 20px;display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-height:32px}
+.psel-label{font-size:10px;color:#484f58;text-transform:uppercase;letter-spacing:.06em;flex-shrink:0;margin-right:4px}
+.psel-btn{font-size:10px;padding:2px 9px;border-radius:10px;cursor:pointer;font-weight:500;transition:all .15s;outline:none}
 
 /* Tabs */
 .tabs{background:#161b22;border-bottom:1px solid #30363d;padding:0 16px;display:flex;gap:0}
@@ -514,6 +531,7 @@ span.dim{color:#484f58}
     <button class="btn" style="background:#238636;padding:6px 14px;font-size:12px" onclick="triggerRunNow()" id="runNowBtn">▶ Run Now</button>
   </div>
 </div>
+<div class="plat-select-bar" id="platSelectBar"></div>
 
 <div class="tabs">
   <div class="tab active" onclick="switchTab('today',this)">Today</div>
@@ -567,12 +585,42 @@ async function stopCron(){
   await fetch('/api/cron/stop',{method:'POST'});
   await updateCronStatus();
 }
+let selectedPlatforms=new Set();
+
+function initPlatformSelect(){
+  const bar=document.getElementById('platSelectBar');
+  if(!bar) return;
+  const plats=Object.keys(PC);
+  const btns=plats.map(p=>{
+    const c=pc(p);
+    return`<button class="psel-btn" id="psel-${p}" onclick="togglePlatSel('${p}')"
+      style="background:transparent;color:${c.text};border:1px solid ${c.dot}44"
+    >${platIcon(p)}${p}</button>`;
+  }).join('');
+  bar.innerHTML=`<span class="psel-label">Force push to:</span>${btns}<span style="font-size:10px;color:#484f58;margin-left:6px" id="pselHint">select platforms to prioritise in Run Now</span>`;
+}
+
+function togglePlatSel(p){
+  const btn=document.getElementById('psel-'+p);
+  const c=pc(p);
+  if(selectedPlatforms.has(p)){
+    selectedPlatforms.delete(p);
+    if(btn){btn.style.background='transparent';btn.style.borderColor=c.dot+'44';}
+  } else {
+    selectedPlatforms.add(p);
+    if(btn){btn.style.background=c.bg;btn.style.borderColor=c.dot;}
+  }
+  const hint=document.getElementById('pselHint');
+  if(hint) hint.textContent=selectedPlatforms.size>0?`${selectedPlatforms.size} platform${selectedPlatforms.size>1?'s':''} selected — Run Now will prioritise ${[...selectedPlatforms].join(', ')}`:'select platforms to prioritise in Run Now';
+}
+
 async function triggerRunNow(){
   const btn=document.getElementById('runNowBtn');
   btn.textContent='Starting...';btn.disabled=true;
-  await fetch('/api/run',{method:'POST'});
+  const plats=[...selectedPlatforms].join(',');
+  const url='/api/run'+(plats?'?platforms='+encodeURIComponent(plats):'');
+  await fetch(url,{method:'POST'});
   btn.textContent='▶ Running...';
-  // Switch to log tab immediately so user can watch
   switchTab('log',document.querySelector('.tab:last-child'));
   renderLog();
   setTimeout(()=>{btn.textContent='▶ Run Now';btn.disabled=false;},8000);
@@ -625,13 +673,13 @@ function updateProgress(){
     const failPct=Math.min(100-okPct,Math.round(bad/lim*100));
     const c=pc(p);
     const full=ok>=lim;
-    const cardStyle=bad>0&&!full?'border-color:#f8514933':full?'border-color:#388bfd44':'';
+    // Colors: green = ok, red = fail, yellow = budget reached
+    const barOkColor=full?'#e3b341':'#3fb950';
+    const cardStyle=bad>0&&!full?'border-color:#f8514933':full?'border-color:#e3b34133':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
-    const labelColor=bad>0&&!full?'#f85149':full?'#388bfd':'#8b949e';
-    const barOkColor=full?'#388bfd':'#3fb950';
-    const cappedTag=full?`<span style="font-size:9px;color:#388bfd;background:#388bfd18;padding:1px 5px;border-radius:3px;margin-left:5px;font-weight:700;letter-spacing:.05em">DONE</span>`:'';
+    const labelColor=full?'#e3b341':bad>0?'#f85149':'#8b949e';
     return`<div class="plat-progress" style="${cardStyle}">
-  <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a>${cappedTag}</span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
+  <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
   <div class="bar-bg"><div style="height:100%;width:${okPct}%;background:${barOkColor};transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
 </div>`;
   }
@@ -654,12 +702,37 @@ function updateRunStatus(){
   const s=D.stats;
   const dot=document.getElementById('runDot');
   const status=document.getElementById('runStatus');
-  if(!s.lastRunTs){dot.className='run-dot idle';status.textContent='No runs yet today';return;}
+
+  // Active run
+  if(s.runState&&s.runState.startsWith('running')){
+    dot.className='run-dot';
+    const type=s.runState==='running-manual'?'Manual':'Scheduled';
+    status.innerHTML=`<strong style="color:#3fb950">▶ ${type} run in progress…</strong>`;
+    return;
+  }
+
+  // All budgets full?
+  const limits=s.limits||{};
+  const counts=s.todayCounts||{};
+  const allFull=Object.keys(limits).length>0&&Object.keys(limits).every(p=>(counts[p]||0)>=limits[p]);
+  if(allFull){
+    dot.className='run-dot idle';
+    status.innerHTML=`<span style="color:#e3b341">✓ All platform budgets filled for today — next fresh batch tomorrow</span>`;
+    return;
+  }
+
+  if(!s.lastRunTs){
+    dot.className='run-dot idle';
+    status.textContent='No runs yet today — scheduler will start at 8:00am';
+    return;
+  }
+
   const diff=Date.now()-s.lastRunTs*1000;
   const minsAgo=Math.floor(diff/60000);
-  const runsLeft=(s.maxRuns||3)-(s.runsToday||0);
-  if(minsAgo<5){dot.className='run-dot';status.textContent='Pipeline running or just finished';}
-  else{dot.className='run-dot idle';status.textContent=`Last run ${minsAgo<60?minsAgo+'m ago':Math.floor(minsAgo/60)+'h ago'} · ${runsLeft} run${runsLeft!==1?'s':''} remaining today · Next: ${fmtCountdown(s.nextRunTs)}`;}
+  const lastStr=minsAgo<2?'just now':minsAgo<60?`${minsAgo}m ago`:`${Math.floor(minsAgo/60)}h ${minsAgo%60}m ago`;
+  const nextStr=s.nextRunTs?fmtCountdown(s.nextRunTs):'soon';
+  dot.className='run-dot idle';
+  status.textContent=`Last run ${lastStr} · Next scheduled run in ${nextStr} · ${s.runsToday||0} scheduled run${(s.runsToday||0)!==1?'s':''} today`;
 }
 
 function switchTab(tab,el){
@@ -912,6 +985,7 @@ function renderLogContent(){
   box.innerHTML=html;
 }
 
+initPlatformSelect();
 refreshAll();
 updateCronStatus();
 setInterval(refreshAll,30000);
