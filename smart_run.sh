@@ -67,13 +67,20 @@ if [ "$MANUAL" = false ]; then
 fi
 
 # --- Run ---
-new_runs=$(( runs_today + 1 ))
+# Only scheduled (automated) runs count against the daily cap
+if [ "$MANUAL" = true ]; then
+    new_runs=$runs_today  # manual runs don't consume quota
+    run_label="manual"
+else
+    new_runs=$(( runs_today + 1 ))
+    run_label="$new_runs/$MAX_RUNS"
+fi
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-log "🚀 Starting run $new_runs/$MAX_RUNS for today ($today)"
+log "🚀 Starting run ($run_label) for today ($today)"
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-# Save state before running
+# Save state before running (timestamp always updated; run count only for scheduled)
 printf "%s\n%s\n%s\n" "$today" "$new_runs" "$now" > "$STATE_FILE"
 
 cd "$SCRIPT_DIR"
@@ -96,9 +103,9 @@ exit_code=${PIPESTATUS[0]}
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ $exit_code -eq 0 ]; then
-    log "✅ Run $new_runs complete."
+    log "✅ Run ($run_label) complete."
 else
-    log "⚠️  Run $new_runs finished with exit code $exit_code."
+    log "⚠️  Run ($run_label) finished with exit code $exit_code."
 fi
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
