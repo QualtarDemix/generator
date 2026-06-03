@@ -1,11 +1,11 @@
 # Changelog
 
 All notable changes to the viral video generator/distributor are recorded here.
-Format: `[date] area — what changed and why`
+Format: `[date time] area — what changed and why`
 
 ---
 
-## 2026-06-03 (continued)
+## 2026-06-03 13:14
 
 ### Downloader — skip already-downloaded videos (no more re-downloads)
 - `MediaDownloadService.downloadVideos()` now loads existing `metadata.json` before starting.
@@ -18,12 +18,14 @@ Format: `[date] area — what changed and why`
 
 ---
 
-## 2026-06-03
+## 2026-06-03 13:07
 
 ### Orchestrator — fixed duplicate uploads to same YouTube/Facebook channel
 - **Root cause**: `isUploaded()` only matched exact platform names and legacy names. If a video was uploaded as `youtube-short`, checking `isUploaded(file, "youtube-video")` returned false, so the same video got uploaded again as a regular video — appearing twice on the channel.
 - **Fix**: added `EXCLUSIVE` map: `youtube-short` ↔ `youtube-video` and `facebook-reel` ↔ `facebook-video` block each other. Once a video is uploaded to either variant of a platform's channel, the sibling variant is skipped.
 - Same video can still go to completely different platforms (Bluesky, Dailymotion, etc.).
+
+## 2026-06-03 13:02
 
 ### Dashboard — platform filter works on downloads, all badges are clickable links
 - **Platform filter (left sidebar) now filters downloads** by which platforms the video was uploaded to, instead of hiding all downloads when a filter is active.
@@ -34,6 +36,8 @@ Format: `[date] area — what changed and why`
 - Downloads API (`/api/downloads`) updated: `uploadedTo` changed from array of strings to array of `{platform, url}` objects so upload URLs are available client-side. `sourceUrl` field added per entry.
 
 ---
+
+## 2026-06-03 12:54
 
 ### Scheduling — randomised gaps, catch-up runs, 24/7 operation
 - **Removed time window** (was 8am–10pm only). Pipeline now runs at any hour.
@@ -57,7 +61,7 @@ Format: `[date] area — what changed and why`
 
 ---
 
-## 2026-06-02
+## 2026-06-02 11:27
 
 ### Dashboard — bar chart and quota display
 - Red failure segments always visible in the bar even when platform is at or over quota.
@@ -66,6 +70,8 @@ Format: `[date] area — what changed and why`
 - Accurate status messaging based on real-time budget state.
 - Fixed Today tab showing empty due to timezone mismatch (UTC vs local date).
 
+## 2026-06-02 10:50
+
 ### Upload fixes (found during live testing)
 - Dailymotion: fixed NPE in upload response handling.
 - Bluesky: improved error detail in exception messages; added per-platform run summary.
@@ -73,6 +79,8 @@ Format: `[date] area — what changed and why`
 - Facebook: fixed null pointer in upload response parsing.
 - Varied description format per video to reduce content duplication flags.
 - Real hashtags now passed to Dailymotion and Bluesky (was sending empty string).
+
+## 2026-06-02 00:41
 
 ### History tab
 - Redesigned Today and History tabs for clarity.
@@ -86,7 +94,7 @@ Format: `[date] area — what changed and why`
 
 ---
 
-## 2026-06-01
+## 2026-06-01 21:43
 
 ### Initial build
 - Initial commit: viral video downloader + multi-platform uploader.
