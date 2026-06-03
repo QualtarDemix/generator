@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to the viral video generator/distributor are recorded here.
+Format: `[date] area — what changed and why`
+
+---
+
+## 2026-06-03
+
+### Scheduling — randomised gaps, catch-up runs, 24/7 operation
+- **Removed time window** (was 8am–10pm only). Pipeline now runs at any hour.
+- **Random gap** between runs: 90–240 minutes, re-randomised after every successful run so upload patterns are unpredictable to platforms.
+- **Catch-up on laptop wake**: calculates how many gap windows were missed while the laptop was closed. Schedules up to 3 catch-up runs in the background, staggered 15–45 min apart. Catch-ups skip the gap check but still respect daily budget limits.
+- **Failed runs no longer block retries**: `last_ts` is only stamped on success. A failed run retries on the next hourly launchd check rather than waiting a full gap.
+- **Run types**: `scheduled`, `catchup`, `manual` — each tracked separately.
+
+### Run history tracking (`media/.run_history.json`)
+- Every run (success or failure) appends a record with: timestamp, end timestamp, date, hour-of-day, run type, success bool, exit code, gap used (min), duration (secs).
+- Intended for future analysis to find optimal upload hours per platform.
+
+### Dashboard — history tab redesign
+- History tab now shows **Downloads (left) and Uploads (right) side-by-side** per day instead of stacked. Easier to see what was downloaded vs what got published each day.
+- **Date filter chips** added above history content — click any date to narrow the view.
+- `nextRunTs` in the stats API now uses the actual stored random gap instead of a hardcoded 3h.
+
+### Bluesky — fixed service token audience (root cause of frequent failures)
+- Service token was being requested with `aud=did:web:<user-pds>` and `lxm=com.atproto.repo.uploadBlob`. Video uploads go to `video.bsky.app`, not the user's PDS, so the token was rejected.
+- Fixed to `aud=did:web:video.bsky.app` + `lxm=app.bsky.video.uploadVideo`. This was the root cause of most Bluesky upload failures.
+
+---
+
+## 2026-06-02
+
+### Dashboard — bar chart and quota display
+- Red failure segments always visible in the bar even when platform is at or over quota.
+- Bar turns blue at exact budget, yellow when over budget.
+- Platform selector added for targeted manual runs.
+- Accurate status messaging based on real-time budget state.
+- Fixed Today tab showing empty due to timezone mismatch (UTC vs local date).
+
+### Upload fixes (found during live testing)
+- Dailymotion: fixed NPE in upload response handling.
+- Bluesky: improved error detail in exception messages; added per-platform run summary.
+- Mastodon: fixed HTTP/2 connection reset error.
+- Facebook: fixed null pointer in upload response parsing.
+- Varied description format per video to reduce content duplication flags.
+- Real hashtags now passed to Dailymotion and Bluesky (was sending empty string).
+
+### History tab
+- Redesigned Today and History tabs for clarity.
+- Fixed re-upload bug where already-uploaded videos could be queued again.
+
+### Platform changes
+- Removed `instagram-video` (only reels supported).
+- Reverted source-exclusion removal; increased Dailymotion download limit.
+- Fixed Bluesky: allow source platform videos to be uploaded to same platform; cap video duration to avoid size limit.
+- Increased Dailymotion download limit.
+
+---
+
+## 2026-06-01
+
+### Initial build
+- Initial commit: viral video downloader + multi-platform uploader.
+- Platforms: YouTube Shorts, YouTube Videos, Instagram Reels, Facebook Reels, Facebook Videos, Dailymotion, Bluesky, Mastodon.
+- Split YouTube into Shorts + regular videos to maximise daily API quota.
+- Dashboard at `localhost:9090` with Today, History, Downloads, Failures, Log tabs.
+- `smart_run.sh` with launchd integration, budget-based skip logic, manual/scheduled run detection.
