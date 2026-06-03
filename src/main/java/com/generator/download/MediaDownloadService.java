@@ -62,7 +62,8 @@ public class MediaDownloadService {
             // download never leaves a partial file that looks like a complete one.
             Path tmp = dir.resolve(filename + ".tmp");
             tmp.toFile().deleteOnExit(); // clean up if JVM exits abnormally
-            boolean ok = "dailymotion".equals(v.getSource())
+            // dailymotion and reddit both need yt-dlp (separate audio/video streams)
+            boolean ok = ("dailymotion".equals(v.getSource()) || "reddit".equals(v.getSource()))
                     ? downloadWithYtDlp(v.getVideoUrl(), tmp)
                     : downloadWithFfmpeg(v.getPlaylistUrl(), tmp);
 

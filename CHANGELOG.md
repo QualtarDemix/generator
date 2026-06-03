@@ -5,6 +5,19 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-04 00:xx
+
+### Reddit — new video source
+- New `RedditApiService`: fetches top-of-day videos from 8 subreddits: `videos`, `nextfuckinglevel`, `PublicFreakout`, `interestingasfuck`, `Unexpected`, `maybemaybemaybe`, `AnimalsBeingBros`, `WatchPeopleDieInside`.
+- Uses unauthenticated public JSON API (`reddit.com/r/{sub}/top.json`) — no credentials needed.
+- Filters: `is_video=true` (native v.redd.it hosted), `over_18=false`. Sorts by engagement score.
+- 1.2s delay between subreddit requests to respect Reddit's rate limit.
+- `MediaDownloadService`: reddit videos downloaded via yt-dlp (v.redd.it separates audio/video tracks).
+- `Main.downloadViral()`: reddit added to source loop, title dedup pool, and 2-day cleanup.
+- `OrchestratorMain`: reddit pool included in pre-flight check and upload source loop.
+
+---
+
 ## 2026-06-03 22:xx
 
 ### run.sh — Force Run starts immediately (no sleep)

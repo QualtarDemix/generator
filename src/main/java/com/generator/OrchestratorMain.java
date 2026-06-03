@@ -163,7 +163,7 @@ public class OrchestratorMain {
         Map<String, List<String>> runSuccesses = new LinkedHashMap<>();
         Map<String, List<String>> runFailures  = new LinkedHashMap<>();
 
-        for (String source : List.of("bluesky", "dailymotion")) {
+        for (String source : List.of("bluesky", "dailymotion", "reddit")) {
             // Manual / Force Run: stop after the first video across all sources
             if (IS_MANUAL && totalVideosProcessed >= 1) break;
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");

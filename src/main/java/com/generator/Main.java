@@ -5,6 +5,7 @@ import com.generator.config.AppConfig;
 import com.generator.download.BlueskyApiService;
 import com.generator.download.DailymotionApiService;
 import com.generator.download.MediaDownloadService;
+import com.generator.download.RedditApiService;
 import com.generator.model.ShortScript;
 import com.generator.model.VideoPost;
 import com.generator.service.*;
@@ -151,7 +152,7 @@ public class Main {
         // download run (e.g. the same clip re-posted under a slightly different title).
         java.util.Set<String> seenTitles = loadExistingNormalizedTitles();
 
-        for (String source : java.util.List.of("bluesky", "dailymotion")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit")) {
             int maxNeeded = 0;
             String bottleneck = "";
 
@@ -179,6 +180,9 @@ public class Main {
             if ("bluesky".equals(source)) {
                 candidates = new BlueskyApiService(client, mapper)
                         .getViralVideos(knownIds.size() + maxNeeded * 3 + 20);
+            } else if ("reddit".equals(source)) {
+                candidates = new RedditApiService(client, mapper)
+                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
             } else {
                 candidates = new DailymotionApiService(client, mapper)
                         .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
@@ -313,7 +317,7 @@ public class Main {
     private static void cleanOldVideos() {
         java.time.Instant cutoff = java.time.Instant.now().minus(2, java.time.temporal.ChronoUnit.DAYS);
         int deleted = 0;
-        for (String source : java.util.List.of("bluesky", "dailymotion")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit")) {
             java.nio.file.Path dir = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, source);
             if (!java.nio.file.Files.exists(dir)) continue;
             try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {
