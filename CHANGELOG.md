@@ -5,6 +5,19 @@ Format: `[date] area — what changed and why`
 
 ---
 
+## 2026-06-03 (continued)
+
+### Downloader — skip already-downloaded videos (no more re-downloads)
+- `MediaDownloadService.downloadVideos()` now loads existing `metadata.json` before starting.
+- If a video's `postId` already appears in metadata **and** the file still exists on disk, it is skipped (message: `Skipping #N: <postId> (already have <file>)`).
+- The updated metadata is still written at the end, so rank ordering reflects the current API response while preserving existing file paths.
+
+### Downloader / Bluesky — fixed binary not found under launchd
+- launchd runs with a minimal PATH that excludes `/opt/homebrew/bin`, so `ffmpeg`, `ffprobe`, and `yt-dlp` were not found, causing every download run to fail silently with "FFmpeg not found".
+- Added `resolveBin(name)` helper in both `MediaDownloadService` and `BlueskyUploadService`: checks `/opt/homebrew/bin/` then `/usr/local/bin/` before falling back to bare name. Works correctly both under launchd and in a terminal session.
+
+---
+
 ## 2026-06-03
 
 ### Orchestrator — fixed duplicate uploads to same YouTube/Facebook channel

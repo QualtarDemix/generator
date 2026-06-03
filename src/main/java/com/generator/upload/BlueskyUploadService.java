@@ -44,9 +44,17 @@ public class BlueskyUploadService {
 
     private static final long MAX_UPLOAD_BYTES = 90L * 1024 * 1024; // Bluesky hard limit ~100 MB
 
+    private static String resolveBin(String name) {
+        for (String prefix : new String[]{"/opt/homebrew/bin/", "/usr/local/bin/"}) {
+            java.io.File f = new java.io.File(prefix + name);
+            if (f.canExecute()) return f.getAbsolutePath();
+        }
+        return name;
+    }
+
     private int[] getVideoDimensions(File videoFile) {
         try {
-            ProcessBuilder pb = new ProcessBuilder("ffprobe", "-v", "error",
+            ProcessBuilder pb = new ProcessBuilder(resolveBin("ffprobe"), "-v", "error",
                 "-select_streams", "v:0",
                 "-show_entries", "stream=width,height",
                 "-of", "csv=p=0", videoFile.getAbsolutePath());
@@ -65,7 +73,7 @@ public class BlueskyUploadService {
         out.deleteOnExit();
         // 4 Mbit/s + max 175s duration → at most ~87 MB (Bluesky hard limit 90 MB)
         ProcessBuilder pb = new ProcessBuilder(
-            "ffmpeg", "-i", videoPath.toAbsolutePath().toString(),
+            resolveBin("ffmpeg"), "-i", videoPath.toAbsolutePath().toString(),
             "-t", "175",
             "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
             "-pix_fmt", "yuv420p",
