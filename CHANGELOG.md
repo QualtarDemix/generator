@@ -7,9 +7,16 @@ Format: `[date time] area — what changed and why`
 
 ## 2026-06-04 00:xx
 
+### Reddit — switched from JSON API to RSS (no auth required)
+- Reddit's public `.json` API returns 403 even with correct User-Agent; OAuth app creation blocked by reCAPTCHA on Reddit's prefs page.
+- Switched `RedditApiService` to use Atom RSS feeds (`reddit.com/r/{sub}/top.rss`) — no credentials, no app registration needed.
+- Filters entries by extracting the `[link]` URL from RSS content HTML; only keeps native v.redd.it videos.
+- yt-dlp downloads via the post permalink (handles audio+video merge for v.redd.it).
+- Subreddit list updated: dropped `videos` (mostly YouTube links), added `funny`.
+
 ### Reddit — new video source
-- New `RedditApiService`: fetches top-of-day videos from 8 subreddits: `videos`, `nextfuckinglevel`, `PublicFreakout`, `interestingasfuck`, `Unexpected`, `maybemaybemaybe`, `AnimalsBeingBros`, `WatchPeopleDieInside`.
-- Uses unauthenticated public JSON API (`reddit.com/r/{sub}/top.json`) — no credentials needed.
+- New `RedditApiService`: fetches top-of-day videos from 8 subreddits: `nextfuckinglevel`, `PublicFreakout`, `interestingasfuck`, `Unexpected`, `maybemaybemaybe`, `AnimalsBeingBros`, `WatchPeopleDieInside`, `funny`.
+- 1.2s delay between subreddit requests to respect Reddit's rate limit.
 - Filters: `is_video=true` (native v.redd.it hosted), `over_18=false`. Sorts by engagement score.
 - 1.2s delay between subreddit requests to respect Reddit's rate limit.
 - `MediaDownloadService`: reddit videos downloaded via yt-dlp (v.redd.it separates audio/video tracks).
