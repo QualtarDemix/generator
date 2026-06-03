@@ -119,15 +119,17 @@ public class DashboardMain {
             result.set("todayFailCounts", todayFailCounts);
 
             // Run state
-            long lastRunTs = 0; int runsToday = 0;
+            long lastRunTs = 0; int runsToday = 0; int nextGapMin = 0;
             Path stPath = Path.of(STATE_FILE);
             if (Files.exists(stPath)) {
                 List<String> lines = Files.readAllLines(stPath);
                 if (lines.size() >= 3 && today.equals(lines.get(0).trim())) {
                     runsToday = Integer.parseInt(lines.get(1).trim());
                     lastRunTs = Long.parseLong(lines.get(2).trim());
+                    if (lines.size() >= 4) nextGapMin = Integer.parseInt(lines.get(3).trim());
                 }
             }
+            if (nextGapMin <= 0) nextGapMin = 150; // default display fallback
             // Detect active run from lock file
             String runState = "idle";
             Path lockPath = Path.of("./media/.run_lock");
@@ -137,8 +139,8 @@ public class DashboardMain {
 
             result.put("lastRunTs",   lastRunTs);
             result.put("runsToday",   runsToday);
-            result.put("minGapHours", 3);
-            result.put("nextRunTs",   lastRunTs > 0 ? lastRunTs + 3 * 3600 : 0);
+            result.put("nextGapMin",  nextGapMin);
+            result.put("nextRunTs",   lastRunTs > 0 ? lastRunTs + (long) nextGapMin * 60 : 0);
             result.put("runState",    runState);
 
             return m.writeValueAsString(result);
@@ -491,6 +493,17 @@ span.dim{color:#484f58}
 .plat-upload-badge{font-size:10px;padding:3px 9px;border-radius:10px;font-weight:500;text-decoration:none;display:inline-flex;align-items:center;gap:3px;transition:opacity .15s}
 .plat-upload-badge:hover{opacity:.75}
 
+/* History 2-column layout */
+.history-cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+@media(max-width:700px){.history-cols{grid-template-columns:1fr}}
+.history-col-hdr{font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid #21262d}
+
+/* Date filter chips */
+.date-filter{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}
+.date-chip{font-size:11px;padding:2px 9px;border-radius:10px;background:#21262d;color:#8b949e;cursor:pointer;border:1px solid #30363d;transition:all .15s}
+.date-chip:hover{border-color:#484f58;color:#c9d1d9}
+.date-chip.active{background:#388bfd22;border-color:#388bfd;color:#79c0ff}
+
 /* Empty */
 .empty{text-align:center;padding:60px 20px;color:#8b949e}
 .empty h2{font-size:15px;font-weight:600;margin-bottom:6px;color:#c9d1d9}
@@ -553,6 +566,7 @@ function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';retur
 let D={uploads:[],history:[],downloads:[],failures:[],stats:{}};
 let activeTab='today';
 let activeFilter=null;
+let activeDateFilter=null;
 
 function esc(s){if(!s)return'';return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function fmtTime(iso){if(!iso)return'';try{return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch{return '';}}
@@ -740,7 +754,7 @@ function updateRunStatus(){
 }
 
 function switchTab(tab,el){
-  activeTab=tab;activeFilter=null;
+  activeTab=tab;activeFilter=null;activeDateFilter=null;
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   el.classList.add('active');
   render();
@@ -810,7 +824,7 @@ function renderToday(){
 function isoDate(iso){if(!iso)return'unknown';try{return new Date(iso).toLocaleDateString('en-CA');}catch{return iso.substring?iso.substring(0,10):'unknown';}}
 
 function renderHistory(){
-  // Sidebar: platform filter (only affects uploads section)
+  // Sidebar: platform filter
   const allUploadItems=D.uploads.flatMap(g=>g.uploads);
   const counts={};
   allUploadItems.forEach(u=>{counts[u.platform]=(counts[u.platform]||0)+1;});
@@ -840,15 +854,45 @@ function renderHistory(){
     dateMap[date].downloads.push(d);
   });
 
-  const dates=Object.keys(dateMap).filter(d=>d!=='unknown').sort().reverse();
-  if(dateMap['unknown']) dates.push('unknown');
+  const allDates=Object.keys(dateMap).filter(d=>d!=='unknown').sort().reverse();
+  if(dateMap['unknown']) allDates.push('unknown');
+  if(!allDates.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No history yet</h2></div>';return;}
 
-  if(!dates.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No history yet</h2></div>';return;}
+  // Date filter chips above content
+  const chipHtml=`<div class="date-filter">
+    <span class="date-chip${activeDateFilter===null?' active':''}" onclick="activeDateFilter=null;renderHistory()">All dates</span>
+    ${allDates.filter(d=>d!=='unknown').map(d=>`<span class="date-chip${activeDateFilter===d?' active':''}" onclick="activeDateFilter='${d}';renderHistory()">${fmtDate(d)}</span>`).join('')}
+  </div>`;
+
+  const dates=activeDateFilter?[activeDateFilter]:allDates;
 
   const html=dates.map(date=>{
     const day=dateMap[date];
+    if(!day) return'';
 
-    // Uploads section — group by videoFile
+    // Left column: Downloads
+    const dlRows=day.downloads.map(d=>{
+      const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
+      const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
+      const platBadges=(d.uploadedTo||[]).map(p=>{const c=pc(p);return`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${p}</span>`;}).join('');
+      return`<div class="history-row">
+  <div class="history-meta">
+    <span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>
+    <span class="history-ts">${fmtTime(d.downloadedAt)}</span>
+  </div>
+  ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
+  ${d.description?`<div class="cdesc" style="margin-bottom:6px">${esc(d.description.substring(0,140))}${d.description.length>140?'…':''}</div>`:''}
+  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:4px">👤 ${esc(d.author)}</div>`:''}
+  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
+  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+    <span class="history-fname">${esc(d.videoFile)}</span>
+    ${d.uploaded?'<span style="font-size:10px;color:#3fb950">✓ uploaded</span>':'<span style="font-size:10px;color:#8b949e">pending</span>'}
+    ${platBadges}
+  </div>
+</div>`;
+    }).join('');
+
+    // Right column: Uploads
     const uploadVideos=Object.values(day.uploadsByFile);
     const filteredVideos=activeFilter
       ?uploadVideos.filter(v=>v.entries.some(u=>u.platform===activeFilter))
@@ -870,39 +914,26 @@ function renderHistory(){
 </div>`;
     }).join('');
 
-    // Downloads section — only shown when no platform filter active
-    const dlRows=activeFilter?'':day.downloads.map(d=>{
-      const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
-      const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-      const platBadges=(d.uploadedTo||[]).map(p=>{const c=pc(p);return`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${p}</span>`;}).join('');
-      return`<div class="history-row">
-  <div class="history-meta">
-    <span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>
-    <span class="history-ts">${fmtTime(d.downloadedAt)}</span>
-  </div>
-  ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
-  ${d.description?`<div class="cdesc" style="margin-bottom:6px">${esc(d.description.substring(0,140))}${d.description.length>140?'…':''}</div>`:''}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:4px">👤 ${esc(d.author)}</div>`:''}
-  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-    <span class="history-fname">${esc(d.videoFile)}</span>
-    ${d.uploaded?'<span style="font-size:10px;color:#3fb950">✓ uploaded</span>':'<span style="font-size:10px;color:#8b949e">pending</span>'}
-    ${platBadges}
-  </div>
-</div>`;
-    }).join('');
-
     if(!uploadRows&&!dlRows) return'';
 
-    const totalItems=filteredVideos.length+(activeFilter?0:day.downloads.length);
+    const totalUploaded=filteredVideos.length;
+    const totalDownloaded=day.downloads.length;
     return`<div class="day-group">
-  <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalItems} item${totalItems!==1?'s':''}</span></div>
-  ${uploadRows?`<div style="font-size:10px;color:#3fb95099;text-transform:uppercase;letter-spacing:.07em;margin-bottom:6px">↑ Uploaded</div>${uploadRows}`:''}
-  ${dlRows?`<div style="font-size:10px;color:#79c0ff99;text-transform:uppercase;letter-spacing:.07em;margin-bottom:6px${uploadRows?';margin-top:14px':''}">↓ Downloaded</div>${dlRows}`:''}
+  <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalDownloaded} downloaded · ${totalUploaded} uploaded</span></div>
+  <div class="history-cols">
+    <div>
+      <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${totalDownloaded})</div>
+      ${dlRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads</div>'}
+    </div>
+    <div>
+      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${totalUploaded})</div>
+      ${uploadRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads</div>'}
+    </div>
+  </div>
 </div>`;
   }).filter(Boolean).join('');
 
-  document.getElementById('main').innerHTML=html||'<div class="empty"><h2>No history yet</h2></div>';
+  document.getElementById('main').innerHTML=chipHtml+(html||'<div class="empty"><h2>No history for selected date</h2></div>');
 }
 
 // ── DOWNLOADS ────────────────────────────────────────────────────────────────

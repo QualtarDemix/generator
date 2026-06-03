@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # smart_run.sh — runs the pipeline intelligently
-# - Runs whenever platform budgets remain; min 3h gap between scheduled runs; only 8am–10pm
-# - Manual runs (TTY or FORCE=1) always execute regardless of time/gap
-# - Every line timestamped, shown in terminal AND saved to log
+# - Runs 24/7, random gap (90-240 min) between scheduled runs
+# - Manual runs (TTY or FORCE=1) skip all checks
+# - Catch-up runs (CATCHUP=1) skip gap check but still respect budgets
+# - If runs were missed (laptop closed), schedules catch-ups at random intervals
+# - Tracks full run history in media/.run_history.json for future optimal scheduling
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_FILE="$SCRIPT_DIR/media/.run_state"
+HISTORY_FILE="$SCRIPT_DIR/media/.run_history.json"
 LOCK_FILE="$SCRIPT_DIR/media/.run_lock"
 LOG_FILE="$SCRIPT_DIR/media/smart_run.log"
-
-MIN_GAP_HOURS=3
-START_HOUR=8
-END_HOUR=22
 
 mkdir -p "$SCRIPT_DIR/media"
 
@@ -20,25 +19,57 @@ trap "rm -f '$LOCK_FILE'" EXIT
 
 now=$(date +%s)
 today=$(date +%Y-%m-%d)
-hour=$(date +%-H)
 
-# Read state: line1=date, line2=runs_today, line3=last_ts
+# Read state: line1=date, line2=runs_today, line3=last_ts, line4=next_gap_min
 if [ -f "$STATE_FILE" ]; then
     last_date=$(sed -n '1p' "$STATE_FILE")
     runs_today=$(sed -n '2p' "$STATE_FILE")
     last_ts=$(sed -n '3p' "$STATE_FILE")
+    next_gap_min=$(sed -n '4p' "$STATE_FILE")
 else
-    last_date=""; runs_today=0; last_ts=0
+    last_date=""; runs_today=0; last_ts=0; next_gap_min=0
+fi
+[ -z "$next_gap_min" ] && next_gap_min=0
+[ -z "$last_ts" ]      && last_ts=0
+[ -z "$runs_today" ]   && runs_today=0
+
+# Reset run counter on new day (gap/history logic uses epoch timestamps, no reset needed)
+if [ "$last_date" != "$today" ]; then
+    runs_today=0
 fi
 
-# Reset counter on new day
-if [ "$last_date" != "$today" ]; then
-    runs_today=0; last_ts=0
-fi
+# Pick a random gap if none stored
+[ "$next_gap_min" -le 0 ] && next_gap_min=$(( 90 + RANDOM % 151 ))
 
 # Timestamped log — goes to terminal AND file
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+# Append a run record to the history file
+record_run() {
+    local start_ts="$1" end_ts="$2" run_type="$3" success="$4" exit_code="$5" gap_min="$6"
+    python3 - <<PYEOF 2>/dev/null
+import json, os, datetime
+path = '$HISTORY_FILE'
+data = {'runs': []}
+if os.path.exists(path):
+    try: data = json.load(open(path))
+    except: pass
+if 'runs' not in data: data['runs'] = []
+data['runs'].append({
+    'ts':       $start_ts,
+    'endTs':    $end_ts,
+    'date':     datetime.datetime.fromtimestamp($start_ts).strftime('%Y-%m-%d'),
+    'hour':     datetime.datetime.fromtimestamp($start_ts).hour,
+    'runType':  '$run_type',
+    'success':  $success,
+    'exitCode': $exit_code,
+    'gapMin':   $gap_min,
+    'durSecs':  $end_ts - $start_ts,
+})
+with open(path, 'w') as f: json.dump(data, f, indent=2)
+PYEOF
 }
 
 # Budget-full check — skip if every platform has reached its daily limit
@@ -56,58 +87,71 @@ except:
 " 2>/dev/null
 }
 
-# Detect manual vs automated run (TTY = manual terminal, or FORCE=1 from dashboard)
+# ── Detect run type ───────────────────────────────────────────────────────────
 if [ -t 0 ] || [ "${FORCE:-0}" = "1" ]; then
-    MANUAL=true
+    RUN_TYPE="manual"
     export MANUAL_RUN=1
-    log "👤 Manual run — skipping time/gap checks"
+    log "👤 Manual run — skipping all checks"
+elif [ "${CATCHUP:-0}" = "1" ]; then
+    RUN_TYPE="catchup"
+    export MANUAL_RUN=0
+    log "🔄 Catch-up run"
 else
-    MANUAL=false
+    RUN_TYPE="scheduled"
     export MANUAL_RUN=0
 fi
 
-# --- Checks (automated only) ---
-if [ "$MANUAL" = false ]; then
-    if [ "$hour" -lt "$START_HOUR" ] || [ "$hour" -ge "$END_HOUR" ]; then
-        log "⏰ Outside active window (${START_HOUR}:00–${END_HOUR}:00), skipping."
-        exit 0
-    fi
-
+# ── Checks (not manual) ───────────────────────────────────────────────────────
+if [ "$RUN_TYPE" != "manual" ]; then
     if [ "$(all_budgets_full)" = "true" ]; then
         log "✅ All platform budgets filled for today — skipping."
         exit 0
     fi
 
-    hours_since=$(( (now - last_ts) / 3600 ))
-    if [ "$last_ts" -gt 0 ] && [ "$hours_since" -lt "$MIN_GAP_HOURS" ]; then
-        log "⏳ Too soon (${hours_since}h since last run, need ${MIN_GAP_HOURS}h), skipping."
-        exit 0
+    # Gap check (skip for catch-up runs — they already waited their random delay)
+    if [ "$RUN_TYPE" = "scheduled" ]; then
+        secs_since=$(( now - last_ts ))
+        gap_secs=$(( next_gap_min * 60 ))
+        if [ "$last_ts" -gt 0 ] && [ "$secs_since" -lt "$gap_secs" ]; then
+            mins_remaining=$(( (gap_secs - secs_since) / 60 ))
+            log "⏳ Too soon (need ${next_gap_min}m gap, ~${mins_remaining}m remaining) — skipping."
+            exit 0
+        fi
+
+        # How many gap windows were missed while laptop was closed?
+        if [ "$last_ts" -gt 0 ] && [ "$next_gap_min" -gt 0 ]; then
+            elapsed_min=$(( secs_since / 60 ))
+            windows_missed=$(( elapsed_min / next_gap_min - 1 ))
+            [ "$windows_missed" -lt 0 ] && windows_missed=0
+        else
+            windows_missed=0
+        fi
+    else
+        windows_missed=0
     fi
 fi
 
-# --- Run ---
-# Only scheduled runs increment the counter (for display); manual runs don't
-if [ "$MANUAL" = true ]; then
+# ── Run ───────────────────────────────────────────────────────────────────────
+if [ "$RUN_TYPE" = "scheduled" ] || [ "$RUN_TYPE" = "catchup" ]; then
+    new_runs=$(( runs_today + 1 ))
+    run_label="$RUN_TYPE run $new_runs today"
+    echo "$RUN_TYPE" > "$LOCK_FILE"
+else
     new_runs=$runs_today
     run_label="manual"
     echo "manual" > "$LOCK_FILE"
-else
-    new_runs=$(( runs_today + 1 ))
-    run_label="scheduled run $new_runs today"
-    echo "scheduled" > "$LOCK_FILE"
 fi
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 log "🚀 Starting $run_label ($today)"
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-# Save state (timestamp always updated; run count only for scheduled)
-printf "%s\n%s\n%s\n" "$today" "$new_runs" "$now" > "$STATE_FILE"
+# Save run count now; keep old last_ts until success so failures don't block retries
+printf "%s\n%s\n%s\n%s\n" "$today" "$new_runs" "$last_ts" "$next_gap_min" > "$STATE_FILE"
 
 cd "$SCRIPT_DIR"
 
-# First run of the day → download fresh videos + upload
-# Subsequent runs → upload only from existing pool
+# First run of the day → download fresh videos + upload; subsequent → upload only
 if [ "$runs_today" -eq 0 ]; then
     MODE="all"
     log "📥 First run of the day — downloading fresh videos + uploading"
@@ -116,17 +160,41 @@ else
     log "📤 Using today's downloaded videos — uploading only"
 fi
 
+run_start=$now
 ./run.sh "$MODE" 2>&1 | while IFS= read -r line; do
     echo "[$(date '+%H:%M:%S')] $line" | tee -a "$LOG_FILE"
 done
 
 exit_code=${PIPESTATUS[0]}
+run_end=$(date +%s)
 
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ $exit_code -eq 0 ]; then
-    log "✅ Done — $run_label complete."
+    log "✅ Done — $run_label complete ($(( run_end - run_start ))s)."
+
+    # New random gap for the next run
+    new_gap=$(( 90 + RANDOM % 151 ))
+    log "⏱  Next run gap: ${new_gap}m (~$(( new_gap / 60 ))h $(( new_gap % 60 ))m)"
+    printf "%s\n%s\n%s\n%s\n" "$today" "$new_runs" "$run_end" "$new_gap" > "$STATE_FILE"
+
+    # Record success in history
+    record_run "$run_start" "$run_end" "$RUN_TYPE" "True" "$exit_code" "$next_gap_min"
+
+    # Schedule catch-up runs for missed windows (cap at 3, staggered 15-45 min apart)
+    if [ "$RUN_TYPE" = "scheduled" ] && [ "${windows_missed:-0}" -gt 0 ]; then
+        catchups=$(( windows_missed > 3 ? 3 : windows_missed ))
+        log "📅 Missed $windows_missed window(s) while away — scheduling $catchups catch-up run(s)"
+        for i in $(seq 1 $catchups); do
+            delay=$(( (15 + RANDOM % 31) * 60 * i ))
+            log "   └ catch-up $i in $(( delay / 60 ))m"
+            ( sleep "$delay" && CATCHUP=1 "$SCRIPT_DIR/smart_run.sh" ) &
+            disown $!
+        done
+    fi
 else
-    log "⚠️  $run_label finished with exit code $exit_code."
+    log "⚠️  $run_label finished with exit code $exit_code — will retry on next scheduled check."
+    # Record failure in history
+    record_run "$run_start" "$run_end" "$RUN_TYPE" "False" "$exit_code" "$next_gap_min"
 fi
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
