@@ -7,6 +7,16 @@ Format: `[date] area — what changed and why`
 
 ## 2026-06-03
 
+### Dashboard — platform filter works on downloads, all badges are clickable links
+- **Platform filter (left sidebar) now filters downloads** by which platforms the video was uploaded to, instead of hiding all downloads when a filter is active.
+- **Download source badge is now a clickable link** to the original post:
+  - Bluesky: `bsky.app/profile/{handle}/post/{postId}`
+  - Dailymotion: original `videoUrl` from metadata
+- **Upload platform badges are now clickable links** to the actual uploaded video on each platform (YouTube, Dailymotion, Bluesky, etc.). Works in both History and Downloads tabs.
+- Downloads API (`/api/downloads`) updated: `uploadedTo` changed from array of strings to array of `{platform, url}` objects so upload URLs are available client-side. `sourceUrl` field added per entry.
+
+---
+
 ### Scheduling — randomised gaps, catch-up runs, 24/7 operation
 - **Removed time window** (was 8am–10pm only). Pipeline now runs at any hour.
 - **Random gap** between runs: 90–240 minutes, re-randomised after every successful run so upload patterns are unpredictable to platforms.

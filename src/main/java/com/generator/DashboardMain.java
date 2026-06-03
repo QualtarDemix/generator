@@ -246,19 +246,22 @@ public class DashboardMain {
         try {
             ObjectMapper m = new ObjectMapper();
             ArrayNode result = m.createArrayNode();
-            Set<String> uploadedFiles = new HashSet<>();
-            Map<String, Set<String>> uploadedPlatforms = new HashMap<>();
+            // file -> list of {platform, url} objects
+            Map<String, List<ObjectNode>> uploadedPlatforms = new HashMap<>();
             Path logPath = Path.of(LOG_FILE);
             if (Files.exists(logPath)) {
                 JsonNode log = m.readTree(logPath.toFile());
                 log.path("uploads").fields().forEachRemaining(e -> {
-                    uploadedFiles.add(e.getKey());
-                    Set<String> plats = new HashSet<>();
+                    List<ObjectNode> entries = new ArrayList<>();
                     for (JsonNode item : e.getValue()) {
                         String p = item.isTextual() ? item.asText() : item.path("platform").asText();
-                        if (!p.isEmpty()) plats.add(p);
+                        if (p.isEmpty()) continue;
+                        ObjectNode pu = m.createObjectNode();
+                        pu.put("platform", p);
+                        pu.put("url", item.path("url").asText(""));
+                        entries.add(pu);
                     }
-                    uploadedPlatforms.put(e.getKey(), plats);
+                    uploadedPlatforms.put(e.getKey(), entries);
                 });
             }
             for (String source : List.of("bluesky", "dailymotion")) {
@@ -267,19 +270,27 @@ public class DashboardMain {
                 for (JsonNode v : m.readTree(meta.toFile())) {
                     ObjectNode entry = m.createObjectNode();
                     String file = v.path("downloadedFile").asText("");
+                    String handle = v.path("author").path("handle").asText("");
+                    String postId = v.path("postId").asText("");
+                    // Source URL: original post on its platform
+                    String sourceUrl = source.equals("bluesky")
+                        ? "https://bsky.app/profile/" + handle + "/post/" + postId
+                        : v.path("videoUrl").asText("");
                     entry.put("source",       source);
+                    entry.put("sourceUrl",    sourceUrl);
                     entry.put("videoFile",    file);
                     entry.put("downloadedAt", v.path("downloadedAt").asText(""));
                     entry.put("title",        v.path("title").asText(""));
                     entry.put("description",  v.path("description").asText(""));
-                    entry.put("author",       v.path("author").path("displayName").asText(v.path("author").path("handle").asText("")));
+                    entry.put("author",       v.path("author").path("displayName").asText(handle));
                     entry.put("likes",        v.path("engagement").path("likes").asInt(0));
                     entry.put("reposts",      v.path("engagement").path("reposts").asInt(0));
                     entry.put("views",        v.path("engagement").path("views").asInt(0));
-                    entry.put("uploaded",     uploadedFiles.contains(file));
-                    ArrayNode plats = m.createArrayNode();
-                    if (uploadedPlatforms.containsKey(file)) uploadedPlatforms.get(file).forEach(plats::add);
-                    entry.set("uploadedTo", plats);
+                    List<ObjectNode> plats = uploadedPlatforms.getOrDefault(file, List.of());
+                    entry.put("uploaded", !plats.isEmpty());
+                    ArrayNode platsArr = m.createArrayNode();
+                    plats.forEach(platsArr::add);
+                    entry.set("uploadedTo", platsArr);
                     result.add(entry);
                 }
             }
@@ -870,14 +881,25 @@ function renderHistory(){
     const day=dateMap[date];
     if(!day) return'';
 
-    // Left column: Downloads
-    const dlRows=day.downloads.map(d=>{
+    // Left column: Downloads (filter by uploadedTo platform when filter active)
+    const filteredDls=activeFilter
+      ?day.downloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter))
+      :day.downloads;
+    const dlRows=filteredDls.map(d=>{
       const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
       const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-      const platBadges=(d.uploadedTo||[]).map(p=>{const c=pc(p);return`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${p}</span>`;}).join('');
+      const srcTag=d.sourceUrl
+        ?`<a href="${esc(d.sourceUrl)}" target="_blank" style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500;text-decoration:none">↓ ${esc(d.source)}</a>`
+        :`<span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>`;
+      const platBadges=(d.uploadedTo||[]).map(pu=>{
+        const p=pu.platform||pu; const c=pc(p);
+        return pu.url
+          ?`<a class="plat-upload-badge" href="${esc(pu.url)}" target="_blank" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</a>`
+          :`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+      }).join('');
       return`<div class="history-row">
   <div class="history-meta">
-    <span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>
+    ${srcTag}
     <span class="history-ts">${fmtTime(d.downloadedAt)}</span>
   </div>
   ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
@@ -917,7 +939,7 @@ function renderHistory(){
     if(!uploadRows&&!dlRows) return'';
 
     const totalUploaded=filteredVideos.length;
-    const totalDownloaded=day.downloads.length;
+    const totalDownloaded=filteredDls.length;
     return`<div class="day-group">
   <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalDownloaded} downloaded · ${totalUploaded} uploaded</span></div>
   <div class="history-cols">
@@ -953,9 +975,17 @@ function renderDownloads(){
   const cards=list.map(d=>{
     const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
     const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-    const platBadges=(d.uploadedTo||[]).map(p=>{const c=pc(p);return`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${p}</span>`;}).join('');
+    const srcBadge=d.sourceUrl
+      ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
+      :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
+    const platBadges=(d.uploadedTo||[]).map(pu=>{
+      const p=pu.platform||pu; const c=pc(p);
+      return pu.url
+        ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
+        :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+    }).join('');
     return`<div class="card">
-  <div class="card-top"><span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span><span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
+  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
   ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
   ${d.description?`<div class="cdesc">${esc(d.description.substring(0,130))}${d.description.length>130?'…':''}</div>`:''}
   ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
