@@ -32,16 +32,30 @@ public class MetadataHumanizerService {
 
     private static final String[][] DESCRIPTION_STYLES = {
         // {style instruction, hashtag placement}
-        {"Write 2-3 short punchy sentences. React first, explain second.", "end"},
-        {"Open with a rhetorical question, then give your take in 1-2 sentences.", "end"},
-        {"Write it like a voice note transcript — run-on, casual, real.", "inline"},
-        {"One-liner reaction followed by one sentence of context. Keep it under 60 words.", "end"},
-        {"Start mid-thought as if continuing a conversation. Use 'so' or 'anyway' or 'ok but'.", "inline"},
-        {"Write exactly 3 sentences: shock → detail → personal opinion.", "end"},
-        {"Use all lowercase. Short fragments. Stream of consciousness.", "end"},
-        {"React like you just showed this to someone in person. Max 2 sentences.", "inline"},
-        {"Ask a genuine question at the end after your 1-2 sentence reaction.", "end"},
-        {"Write like a reddit comment — a bit dry, slightly sarcastic, self-aware.", "end"},
+
+        // Reaction-first formats
+        {"ONE sentence only. Make it punchy, specific, memorable. No filler words.", "end"},
+        {"Write it like a voice note — run-on sentences, no punctuation except commas, like you're talking fast.", "inline"},
+        {"Use all lowercase. 3-5 word fragments only. No full sentences. Staccato rhythm.", "end"},
+        {"React like you just showed this to your group chat. Casual, a bit chaotic, max 2 sentences.", "inline"},
+        {"Write like a Reddit comment — dry, slightly sarcastic, ends with a genuine observation.", "end"},
+
+        // Question-led formats
+        {"Open with a question no one asked but everyone's thinking. One sentence answer after.", "end"},
+        {"Three questions. No answers. Leave the viewer thinking.", "end"},
+        {"Ask one very specific weird question about the video, then answer it bluntly in one sentence.", "end"},
+
+        // Story/narrative formats
+        {"Tell it in 3 bullet points: what happened · why it matters · your take. Bullet symbol •", "end"},
+        {"Write like a true crime podcast intro — dramatic but factual, 2 sentences, leaves you wanting more.", "end"},
+        {"Start mid-story as if the viewer already knows part of it. 'so anyway' or 'turns out' as opener.", "inline"},
+        {"One sentence setup. One sentence punchline. That's it.", "end"},
+
+        // Unusual voice formats
+        {"Write like you're explaining this to someone who just woke up from a coma. Simple, direct, a little bewildered.", "end"},
+        {"Extremely understated. Describe something wild as if it's completely normal. Deadpan.", "end"},
+        {"Write a hot take. One bold controversial-sounding opinion about the video in 1-2 sentences.", "end"},
+        {"Copy the energy of a breaking news caption — short, factual, slightly alarming.", "end"},
     };
 
     private HumanizedMeta callGroq(String title, String desc,
@@ -86,7 +100,7 @@ public class MetadataHumanizerService {
 
         String body = mapper.writeValueAsString(mapper.createObjectNode()
             .put("model", AppConfig.GROQ_MODEL)
-            .put("temperature", 0.85)
+            .put("temperature", 1.0)
             .put("max_tokens", 400)
             .set("messages", mapper.createArrayNode()
                 .add(mapper.createObjectNode()
