@@ -44,9 +44,12 @@ public class DashboardMain {
         server.createContext("/api/cron/stop",  ex -> { cronStop();   serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)); });
         server.createContext("/api/run",        ex -> {
             String q = ex.getRequestURI().getQuery();
-            String plats = "";
-            if (q != null) for (String kv : q.split("&")) if (kv.startsWith("platforms=")) plats = kv.substring("platforms=".length());
-            serve(ex, "application/json", runNow(plats).getBytes(StandardCharsets.UTF_8));
+            String plats = ""; boolean forceBudget = false;
+            if (q != null) for (String kv : q.split("&")) {
+                if (kv.startsWith("platforms=")) plats = kv.substring("platforms=".length());
+                if (kv.equals("force_budget=1")) forceBudget = true;
+            }
+            serve(ex, "application/json", runNow(plats, forceBudget).getBytes(StandardCharsets.UTF_8));
         });
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
@@ -118,6 +121,46 @@ public class DashboardMain {
             }
             result.put("failures", failCount);
             result.set("todayFailCounts", todayFailCounts);
+
+            // Today's upload/failure sequence per platform (for per-slot bar coloring)
+            // Each entry is "ok" or "fail", ordered by timestamp
+            if (Files.exists(logPath)) {
+                JsonNode log = m.readTree(logPath.toFile());
+                java.util.Map<String, java.util.List<long[]>> events = new java.util.HashMap<>(); // platform -> [[ts, 0=ok/1=fail]]
+                log.path("uploads").fields().forEachRemaining(fileEntry -> {
+                    for (JsonNode item : fileEntry.getValue()) {
+                        if (!item.isObject()) continue;
+                        String plat = item.path("platform").asText("");
+                        String at   = item.path("uploadedAt").asText("");
+                        if (plat.isEmpty() || at.isEmpty()) continue;
+                        try {
+                            java.time.Instant inst = java.time.Instant.parse(at);
+                            String d = inst.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString();
+                            if (today.equals(d)) events.computeIfAbsent(plat, k -> new java.util.ArrayList<>()).add(new long[]{inst.toEpochMilli(), 0});
+                        } catch (Exception ignored) {}
+                    }
+                });
+                log.path("failures").fields().forEachRemaining(fileEntry -> {
+                    for (JsonNode item : fileEntry.getValue()) {
+                        String plat = item.path("platform").asText("");
+                        String at   = item.path("failedAt").asText("");
+                        if (plat.isEmpty() || at.isEmpty()) continue;
+                        try {
+                            java.time.Instant inst = java.time.Instant.parse(at);
+                            String d = inst.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString();
+                            if (today.equals(d)) events.computeIfAbsent(plat, k -> new java.util.ArrayList<>()).add(new long[]{inst.toEpochMilli(), 1});
+                        } catch (Exception ignored) {}
+                    }
+                });
+                ObjectNode todaySequence = m.createObjectNode();
+                events.forEach((plat, list) -> {
+                    list.sort(java.util.Comparator.comparingLong(a -> a[0]));
+                    ArrayNode seq = m.createArrayNode();
+                    list.forEach(e -> seq.add(e[1] == 0 ? "ok" : "fail"));
+                    todaySequence.set(plat, seq);
+                });
+                result.set("todaySequence", todaySequence);
+            }
 
             // Run state
             long lastRunTs = 0; int runsToday = 0; int nextGapMin = 0;
@@ -425,11 +468,14 @@ public class DashboardMain {
         } catch (Exception ignored) {}
     }
 
-    private static String runNow(String platforms) {
+    private static String runNow(String platforms, boolean forceBudget) {
         try {
             Path script = Path.of("./smart_run.sh").toAbsolutePath();
             ProcessBuilder pb = new ProcessBuilder("/bin/bash", script.toString());
-            pb.environment().put("FORCE", "1");
+            // Force Run bypasses budget but runs as scheduled (not manual) so all videos are processed
+            // Run Now is manual — only 1 video processed
+            if (!forceBudget) pb.environment().put("FORCE", "1");
+            if (forceBudget)  pb.environment().put("FORCE_BUDGET", "1");
             if (platforms != null && !platforms.isEmpty())
                 pb.environment().put("TARGET_PLATFORMS", java.net.URLDecoder.decode(platforms, StandardCharsets.UTF_8));
             pb.directory(script.getParent().toFile());
@@ -570,9 +616,10 @@ span.dim{color:#484f58}
 .plat-upload-badge{font-size:10px;padding:3px 9px;border-radius:10px;font-weight:500;text-decoration:none;display:inline-flex;align-items:center;gap:3px;transition:opacity .15s}
 .plat-upload-badge:hover{opacity:.75}
 
-/* History 2-column layout */
-.history-cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
-@media(max-width:700px){.history-cols{grid-template-columns:1fr}}
+/* 3-column layout */
+.history-cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;align-items:start}
+@media(max-width:900px){.history-cols{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){.history-cols{grid-template-columns:1fr}}
 .history-col-hdr{font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid #21262d}
 
 /* Date filter chips */
@@ -618,7 +665,8 @@ span.dim{color:#484f58}
   <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
     <span id="cronBadge" style="font-size:11px;padding:3px 10px;border-radius:10px;font-weight:600">checking...</span>
     <button class="btn-sm" id="cronToggle" onclick="toggleCron()">...</button>
-    <button class="btn" style="background:#238636;padding:6px 14px;font-size:12px" onclick="triggerRunNow()" id="runNowBtn">▶ Run Now</button>
+    <button class="btn" style="background:#238636;padding:6px 14px;font-size:12px" onclick="triggerRunNow(false)" id="runNowBtn">▶ Run Now</button>
+    <button class="btn" style="background:#9a3d0c;padding:6px 14px;font-size:12px;border:1px solid #e3b34155" onclick="triggerRunNow(true)" id="forceRunBtn" title="Ignore daily budget limits">⚡ Force Run</button>
   </div>
 </div>
 <div class="plat-select-bar" id="platSelectBar"></div>
@@ -627,6 +675,7 @@ span.dim{color:#484f58}
   <div class="tab active" onclick="switchTab('today',this)">Today</div>
   <div class="tab" onclick="switchTab('uploads',this)" id="tabUploads">Uploads</div>
   <div class="tab" onclick="switchTab('downloads',this)">Downloads</div>
+  <div class="tab" onclick="switchTab('failures',this)" id="tabFailures">Failures</div>
   <div class="tab" onclick="switchTab('history',this)">History</div>
   <div class="tab" onclick="switchTab('log',this)">Log</div>
 </div>
@@ -707,16 +756,25 @@ function togglePlatSel(p){
   if(hint) hint.textContent=selectedPlatforms.size>0?`${selectedPlatforms.size} platform${selectedPlatforms.size>1?'s':''} selected — Run Now will prioritise ${[...selectedPlatforms].join(', ')}`:'select platforms to prioritise in Run Now';
 }
 
-async function triggerRunNow(){
-  const btn=document.getElementById('runNowBtn');
-  btn.textContent='Starting...';btn.disabled=true;
+function setRunControlsDisabled(disabled){
+  const ids=['runNowBtn','forceRunBtn','cronToggle'];
+  ids.forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=disabled;});
+  document.querySelectorAll('.psel-btn').forEach(b=>b.disabled=disabled);
+}
+
+async function triggerRunNow(force=false){
+  setRunControlsDisabled(true);
+  const btn=document.getElementById(force?'forceRunBtn':'runNowBtn');
+  if(btn) btn.textContent=force?'⚡ Force Run in progress...':'▶ Running...';
   const plats=[...selectedPlatforms].join(',');
-  const url='/api/run'+(plats?'?platforms='+encodeURIComponent(plats):'');
+  let url='/api/run';
+  const params=[];
+  if(plats) params.push('platforms='+encodeURIComponent(plats));
+  if(force) params.push('force_budget=1');
+  if(params.length) url+='?'+params.join('&');
   await fetch(url,{method:'POST'});
-  btn.textContent='▶ Running...';
   switchTab('log',document.querySelector('.tab:last-child'));
   renderLog();
-  setTimeout(()=>{btn.textContent='▶ Run Now';btn.disabled=false;},8000);
   setTimeout(refreshAll,5000);
 }
 
@@ -746,15 +804,16 @@ function updateStats(){
   document.getElementById('sRuns').textContent=(s.runsToday??'—');
   document.getElementById('sNext').textContent=cronRunning&&s.nextRunTs?fmtCountdown(s.nextRunTs):'—';
   document.getElementById('sNextLbl').textContent=cronRunning?'next run':'scheduler';
-  // failure badge on Uploads tab
-  const tabUp=document.getElementById('tabUploads');
-  if(tabUp) tabUp.innerHTML='Uploads'+(s.failures>0?` <span class="badge">${s.failures}</span>`:'');
+  // failure badge on Failures tab
+  const tabFail=document.getElementById('tabFailures');
+  if(tabFail) tabFail.innerHTML='Failures'+(s.failures>0?` <span class="badge">${s.failures}</span>`:'');
 }
 
 function updateProgress(){
   const limits=D.stats.limits||{};
   const counts=D.stats.todayCounts||{};
   const fails=D.stats.todayFailCounts||{};
+  const sequence=D.stats.todaySequence||{};
 
   const shortPlats=['youtube-short','instagram-reel','facebook-reel'];
   const vidPlats=['youtube-video','facebook-video','dailymotion','bluesky','mastodon'];
@@ -763,22 +822,24 @@ function updateProgress(){
     const lim=limits[p]||1;
     const ok=counts[p]||0;
     const bad=fails[p]||0;
-    const exact=ok===lim;
     const over=ok>lim;
-    // Scale all segments against max(ok+bad, lim) so red always shows even when quota is full/over
-    const scale=Math.max(ok+bad,lim);
-    const successPct=Math.round(Math.min(ok,lim)/scale*100);
-    const overPct=Math.round(Math.max(0,ok-lim)/scale*100);
-    const failPct=Math.round(bad/scale*100);
+    const exact=ok===lim;
     const c=pc(p);
     const successColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
-    // Red border wins over amber/blue when failures exist
     const cardStyle=bad>0?'border-color:#f8514933':over?'border-color:#e3b34133':exact?'border-color:#388bfd44':'';
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
     const labelColor=over?'#e3b341':exact?'#388bfd':bad>0?'#f85149':'#8b949e';
+    // Build per-slot bar: sequence slots + empty slots up to lim (+ overflow slots)
+    const seq=sequence[p]||[];
+    const totalSlots=Math.max(lim,seq.length);
+    const slotHtml=Array.from({length:totalSlots},(_,i)=>{
+      const s=seq[i];
+      const bg=!s?'#21262d':s==='fail'?'#f85149':i>=lim?'#b08800':successColor;
+      return`<div style="flex:1;height:100%;background:${bg};border-radius:2px;transition:background .3s"></div>`;
+    }).join('<div style="width:2px;flex-shrink:0"></div>');
     return`<div class="plat-progress" style="${cardStyle}">
   <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
-  <div class="bar-bg"><div style="height:100%;width:${successPct}%;background:${successColor};transition:width .3s"></div><div style="height:100%;width:${overPct}%;background:#b08800;transition:width .3s"></div><div class="bar-fail" style="width:${failPct}%"></div></div>
+  <div class="bar-bg" style="padding:1px;gap:0">${slotHtml}</div>
 </div>`;
   }
 
@@ -801,13 +862,21 @@ function updateRunStatus(){
   const dot=document.getElementById('runDot');
   const status=document.getElementById('runStatus');
 
-  // Active run
+  // Active run — disable all controls while running
   if(s.runState&&s.runState.startsWith('running')){
     dot.className='run-dot';
-    const type=s.runState==='running-manual'?'Manual':'Scheduled';
-    status.innerHTML=`<strong style="color:#3fb950">▶ ${type} run in progress…</strong>`;
+    const type=s.runState==='running-manual'?'Manual':s.runState==='running-force'?'Force':'Scheduled';
+    const color=s.runState==='running-force'?'#e3b341':'#3fb950';
+    status.innerHTML=`<strong style="color:${color}">▶ ${type} run in progress…</strong>`;
+    setRunControlsDisabled(true);
     return;
   }
+  // Run finished — restore buttons to original labels and re-enable
+  const runNow=document.getElementById('runNowBtn');
+  const forceRun=document.getElementById('forceRunBtn');
+  if(runNow&&runNow.disabled){runNow.textContent='▶ Run Now';runNow.disabled=false;}
+  if(forceRun&&forceRun.disabled){forceRun.textContent='⚡ Force Run';forceRun.disabled=false;}
+  setRunControlsDisabled(false);
 
   // All budgets full?
   const limits=s.limits||{};
@@ -839,7 +908,7 @@ function updateRunStatus(){
 }
 
 function switchTab(tab,el){
-  activeTab=tab;activeFilter=null;activeDateFilter=null;activeUploadDateFilter=null;activeDownloadDateFilter=null;
+  activeTab=tab;activeFilter=null;activeDateFilter=null;activeUploadDateFilter=null;activeDownloadDateFilter=null;activeFailureDateFilter=null;
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   el.classList.add('active');
   render();
@@ -849,6 +918,7 @@ function render(){
   if(activeTab==='today') renderToday();
   else if(activeTab==='uploads') renderUploads();
   else if(activeTab==='downloads') renderDownloads();
+  else if(activeTab==='failures') renderFailures();
   else if(activeTab==='history') renderHistory();
   else renderLog();
 }
@@ -893,79 +963,74 @@ function renderToday(){
     return;
   }
 
-  // Downloads column (same card style as history)
-  const dlRows=filteredDls.map(d=>{
-    const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
+  // Downloads column — card grid
+  const dlCards=filteredDls.map(d=>{
+    const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
     const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-    const srcTag=d.sourceUrl
-      ?`<a href="${esc(d.sourceUrl)}" target="_blank" style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500;text-decoration:none">↓ ${esc(d.source)}</a>`
-      :`<span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>`;
+    const srcBadge=d.sourceUrl
+      ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
+      :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
     const platBadges=(d.uploadedTo||[]).map(pu=>{
       const p=pu.platform||pu; const c=pc(p);
       return pu.url
-        ?`<a class="plat-upload-badge" href="${esc(pu.url)}" target="_blank" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</a>`
-        :`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+        ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
+        :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
     }).join('');
-    return`<div class="history-row">
-  <div class="history-meta">${srcTag}<span class="history-ts">${fmtTime(d.downloadedAt)}</span></div>
-  ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:4px">👤 ${esc(d.author)}</div>`:''}
+    return`<div class="card">
+  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
+  ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
+  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
   <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-    <span class="history-fname">${esc(d.videoFile)}</span>
-    ${d.uploaded?'<span style="font-size:10px;color:#3fb950">✓ uploaded</span>':'<span style="font-size:10px;color:#8b949e">pending</span>'}
-    ${platBadges}
-  </div>
+  <div class="cfooter"><span class="cfile">${esc(d.videoFile)}</span>${d.uploaded?'<span style="font-size:10px;color:#3fb950;flex-shrink:0">✓</span>':'<span style="font-size:10px;color:#8b949e;flex-shrink:0">pending</span>'}</div>
+  ${platBadges?`<div class="uploaded-plats">${platBadges}</div>`:''}
 </div>`;
   }).join('');
 
-  // Uploads column — successes grouped by file + failures as individual cards
+  // Uploads column (successes) and Failures column (separate)
   const todayActivity=(D.activity.find(g=>g.date===today)||{items:[]}).items;
   const todayFailed=todayActivity.filter(i=>i.status==='failed'&&(!activeFilter||i.platform===activeFilter));
 
-  const uploadRows=[
-    ...filteredVideos.map(v=>{
-      const show=activeFilter?v.uploads.filter(u=>u.platform===activeFilter):v.uploads;
-      const badges=show.map(u=>{
-        const c=pc(u.platform);
-        return u.url
-          ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
-          :`<span class="plat-upload-badge" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
-      }).join('');
-      const lat=show.map(u=>u.uploadedAt).sort().pop()||'';
-      return`<div class="history-row" style="border-color:#3fb95033">
-  <div class="history-meta"><span class="history-fname">${esc(v.videoFile)}</span><span class="history-ts">${fmtTime(lat)}</span></div>
-  ${v.title?`<div class="history-title">${esc(v.title)}</div>`:''}
-  <div class="history-plats">${badges}</div>
+  const uploadCards=filteredVideos.map(v=>{
+    const show=activeFilter?v.uploads.filter(u=>u.platform===activeFilter):v.uploads;
+    const badges=show.map(u=>{
+      const c=pc(u.platform);
+      return u.url
+        ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
+        :`<span class="plat-upload-badge" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
+    }).join('');
+    const lat=show.map(u=>u.uploadedAt).sort().pop()||'';
+    return`<div class="card" style="border-color:#3fb95033">
+  <div class="card-top"><span style="font-size:11px;color:#3fb950">✓ uploaded</span><span class="ctime">${fmtTime(lat)}</span></div>
+  ${v.title?`<div class="ctitle">${esc(v.title)}</div>`:''}
+  <div class="history-plats" style="margin-top:6px">${badges}</div>
+  <div class="cfooter"><span class="cfile">${esc(v.videoFile)}</span></div>
 </div>`;
-    }),
-    ...todayFailed.map(i=>{
-      const c=pc(i.platform);
-      return`<div class="history-row" style="border-left:3px solid #f85149">
-  <div class="history-meta">
-    <span class="badge" style="background:#f8514922;color:#f85149;font-size:10px">${platIcon(i.platform)}${esc(i.platform)}</span>
-    <span class="history-ts">${fmtTime(i.at)}</span>
-  </div>
-  ${i.title?`<div class="history-title">${esc(i.title)}</div>`:''}
-  <div class="cerr" style="margin-top:4px">⚠ ${esc(i.error)}</div>
-  <span class="history-fname">${esc(i.videoFile)}</span>
-</div>`;
-    })
-  ].join('');
+  }).join('');
+
+  const failedCards=todayFailed.map(i=>`<div class="card" style="border-left:3px solid #f85149">
+  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
+  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
+  <div class="cerr">⚠ ${esc(i.error)}</div>
+  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
+</div>`).join('');
 
   document.getElementById('main').innerHTML=`<div>
   <div class="day-hdr" style="margin-bottom:14px">
     <span class="day-date">Today — ${new Date().toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'})}</span>
-    <span class="day-cnt">${filteredDls.length} downloaded · ${filteredVideos.length} uploaded${todayFailed.length>0?` · <span style="color:#f85149">${todayFailed.length} failed</span>`:''}</span>
+    <span class="day-cnt">${filteredDls.length} downloaded · ${filteredVideos.length} uploaded · <span style="color:${todayFailed.length?'#f85149':'#8b949e'}">${todayFailed.length} failed</span></span>
   </div>
   <div class="history-cols">
     <div>
       <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${filteredDls.length})</div>
-      ${dlRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads today</div>'}
+      ${filteredDls.length?`<div class="grid">${dlCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads today</div>'}
     </div>
     <div>
       <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${filteredVideos.length})</div>
-      ${uploadRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads yet</div>'}
+      ${filteredVideos.length?`<div class="grid">${uploadCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads yet</div>'}
+    </div>
+    <div>
+      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${todayFailed.length})</div>
+      ${todayFailed.length?`<div class="grid">${failedCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No failures</div>'}
     </div>
   </div>
 </div>`;
@@ -1028,43 +1093,37 @@ function renderHistory(){
     const filteredDls=activeFilter
       ?day.downloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter))
       :day.downloads;
-    const dlRows=filteredDls.map(d=>{
-      const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
+    const dlCards=filteredDls.map(d=>{
+      const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
       const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-      const srcTag=d.sourceUrl
-        ?`<a href="${esc(d.sourceUrl)}" target="_blank" style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500;text-decoration:none">↓ ${esc(d.source)}</a>`
-        :`<span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>`;
+      const srcBadge=d.sourceUrl
+        ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
+        :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
       const platBadges=(d.uploadedTo||[]).map(pu=>{
         const p=pu.platform||pu; const c=pc(p);
         return pu.url
-          ?`<a class="plat-upload-badge" href="${esc(pu.url)}" target="_blank" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</a>`
-          :`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+          ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
+          :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
       }).join('');
-      return`<div class="history-row">
-  <div class="history-meta">
-    ${srcTag}
-    <span class="history-ts">${fmtTime(d.downloadedAt)}</span>
-  </div>
-  ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
-  ${d.description?`<div class="cdesc" style="margin-bottom:6px">${esc(d.description.substring(0,140))}${d.description.length>140?'…':''}</div>`:''}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:4px">👤 ${esc(d.author)}</div>`:''}
+      return`<div class="card">
+  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
+  ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
+  ${d.description?`<div class="cdesc">${esc(d.description.substring(0,120))}${d.description.length>120?'…':''}</div>`:''}
+  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
   <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-    <span class="history-fname">${esc(d.videoFile)}</span>
-    ${d.uploaded?'<span style="font-size:10px;color:#3fb950">✓ uploaded</span>':'<span style="font-size:10px;color:#8b949e">pending</span>'}
-    ${platBadges}
-  </div>
+  <div class="cfooter"><span class="cfile">${esc(d.videoFile)}</span>${d.uploaded?'<span style="font-size:10px;color:#3fb950;flex-shrink:0">✓</span>':'<span style="font-size:10px;color:#8b949e;flex-shrink:0">pending</span>'}</div>
+  ${platBadges?`<div class="uploaded-plats">${platBadges}</div>`:''}
 </div>`;
     }).join('');
 
-    // Right column: Uploads
+    // Right column: Uploads — card grid
     const uploadVideos=Object.values(day.uploadsByFile);
     const filteredVideos=activeFilter
       ?uploadVideos.filter(v=>v.entries.some(u=>u.platform===activeFilter))
       :uploadVideos;
     filteredVideos.sort((a,b)=>b.latestAt.localeCompare(a.latestAt));
 
-    const uploadRows=filteredVideos.map(v=>{
+    const uploadCards=filteredVideos.map(v=>{
       const show=activeFilter?v.entries.filter(u=>u.platform===activeFilter):v.entries;
       const badges=show.map(u=>{
         const c=pc(u.platform);
@@ -1072,27 +1131,42 @@ function renderHistory(){
           ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
           :`<span class="plat-upload-badge" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
       }).join('');
-      return`<div class="history-row">
-  <div class="history-meta"><span class="history-fname">${esc(v.videoFile)}</span><span class="history-ts">${fmtTime(v.latestAt)}</span></div>
-  ${v.title?`<div class="history-title">${esc(v.title)}</div>`:''}
-  <div class="history-plats">${badges}</div>
+      return`<div class="card">
+  <div class="card-top"><span style="font-size:11px;color:#3fb950">✓ uploaded</span><span class="ctime">${fmtTime(v.latestAt)}</span></div>
+  ${v.title?`<div class="ctitle">${esc(v.title)}</div>`:''}
+  <div class="history-plats" style="margin-top:6px">${badges}</div>
+  <div class="cfooter"><span class="cfile">${esc(v.videoFile)}</span></div>
 </div>`;
     }).join('');
 
-    if(!uploadRows&&!dlRows) return'';
+    // Failures column — from D.activity for this date
+    const actGroup=D.activity.find(g=>g.date===date);
+    const dateFailed=(actGroup?actGroup.items:[]).filter(i=>i.status==='failed'&&(!activeFilter||i.platform===activeFilter));
+    const failedCards=dateFailed.map(i=>`<div class="card" style="border-left:3px solid #f85149">
+  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
+  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
+  <div class="cerr">⚠ ${esc(i.error)}</div>
+  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
+</div>`).join('');
+
+    if(!uploadCards&&!dlCards&&!failedCards) return'';
 
     const totalUploaded=filteredVideos.length;
     const totalDownloaded=filteredDls.length;
     return`<div class="day-group">
-  <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalDownloaded} downloaded · ${totalUploaded} uploaded</span></div>
+  <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalDownloaded} downloaded · ${totalUploaded} uploaded · <span style="color:${dateFailed.length?'#f85149':'#8b949e'}">${dateFailed.length} failed</span></span></div>
   <div class="history-cols">
     <div>
       <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${totalDownloaded})</div>
-      ${dlRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads</div>'}
+      ${dlCards?`<div class="grid">${dlCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads</div>'}
     </div>
     <div>
       <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${totalUploaded})</div>
-      ${uploadRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads</div>'}
+      ${uploadCards?`<div class="grid">${uploadCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads</div>'}
+    </div>
+    <div>
+      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${dateFailed.length})</div>
+      ${failedCards?`<div class="grid">${failedCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No failures</div>'}
     </div>
   </div>
 </div>`;
@@ -1104,7 +1178,15 @@ function renderHistory(){
 // ── UPLOADS ──────────────────────────────────────────────────────────────────
 let activeUploadDateFilter=null;
 function renderUploads(){
-  document.getElementById('sidebar').innerHTML='';
+  // Sidebar: platform filter
+  const allItems=D.activity.flatMap(g=>g.items);
+  const counts={};
+  allItems.forEach(i=>{counts[i.platform]=(counts[i.platform]||0)+1;});
+  let s='<div class="stitle">Platform</div>';
+  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderUploads()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${allItems.length}</span></div>`;
+  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderUploads()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
+  document.getElementById('sidebar').innerHTML=s;
+
   const today=new Date().toLocaleDateString('en-CA');
   // Always include today even if empty
   const dateSet=new Set(D.activity.map(g=>g.date));
@@ -1124,34 +1206,44 @@ function renderUploads(){
   const dates=activeUploadDateFilter?[activeUploadDateFilter]:allDates;
   const html=dates.map(date=>{
     const group=D.activity.find(g=>g.date===date);
-    const items=group?group.items:[];
+    const allGroupItems=group?group.items:[];
+    const items=activeFilter?allGroupItems.filter(i=>i.platform===activeFilter):allGroupItems;
     if(!items.length&&date!==today) return'';
     const ok=items.filter(i=>i.status==='success').length;
     const fail=items.filter(i=>i.status==='failed').length;
 
-    const cards=items.map(i=>{
+    const okCards=items.filter(i=>i.status==='success').map(i=>{
       const c=pc(i.platform);
-      const isOk=i.status==='success';
-      const border=isOk?'border-color:#3fb95033':'border-left:3px solid #f85149';
-      const platBadge=isOk&&i.url
-        ?`<a href="${esc(i.url)}" target="_blank" class="badge" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(i.platform)}${esc(i.platform)} ↗</a>`
-        :`<span class="badge" style="background:${isOk?c.bg:'#f8514922'};color:${isOk?c.text:'#f85149'}">${platIcon(i.platform)}${esc(i.platform)}</span>`;
-      return`<div class="card" style="${border}">
-  <div class="card-top">${platBadge}<span class="ctime">${fmtTime(i.at)}</span></div>
+      return`<div class="card" style="border-color:#3fb95033">
+  <div class="card-top">${i.url?`<a href="${esc(i.url)}" target="_blank" class="badge" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(i.platform)}${esc(i.platform)} ↗</a>`:`<span class="badge" style="background:${c.bg};color:${c.text}">${platIcon(i.platform)}${esc(i.platform)}</span>`}<span class="ctime">${fmtTime(i.at)}</span></div>
   ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
-  ${!isOk&&i.error?`<div class="cerr">⚠ ${esc(i.error)}</div>`:''}
-  ${isOk?`<div style="font-size:10px;color:#3fb950;margin-top:4px">✓ uploaded successfully</div>`:''}
   <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
 </div>`;
     }).join('');
 
+    const failCards=items.filter(i=>i.status==='failed').map(i=>`<div class="card" style="border-left:3px solid #f85149">
+  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
+  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
+  <div class="cerr">⚠ ${esc(i.error)}</div>
+  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
+</div>`).join('');
+
     return`<div class="day-group">
   <div class="day-hdr">
     <span class="day-date">${fmtDate(date)}</span>
-    ${ok>0?`<span class="day-cnt" style="color:#3fb950">✓ ${ok} uploaded</span>`:''}
-    ${fail>0?`<span class="day-cnt" style="color:#f85149;background:#f8514922">✗ ${fail} failed</span>`:''}
+    <span class="day-cnt" style="color:#3fb950">✓ ${ok} uploaded</span>
+    <span class="day-cnt" style="color:${fail?'#f85149':'#8b949e'};background:${fail?'#f8514922':'transparent'}">✗ ${fail} failed</span>
   </div>
-  ${items.length?`<div class="grid">${cards}</div>`:'<div style="color:#484f58;font-size:12px;padding:12px 0">No uploads yet today</div>'}
+  ${items.length?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start">
+    <div>
+      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${ok})</div>
+      ${okCards||'<div style="color:#484f58;font-size:12px;padding:8px 0">None</div>'}
+    </div>
+    <div>
+      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${fail})</div>
+      ${failCards||'<div style="color:#484f58;font-size:12px;padding:8px 0">None</div>'}
+    </div>
+  </div>`:'<div style="color:#484f58;font-size:12px;padding:12px 0">No uploads yet today</div>'}
 </div>`;
   }).filter(Boolean).join('');
 
@@ -1240,6 +1332,64 @@ function renderDownloads(){
   }).filter(Boolean).join('');
 
   document.getElementById('main').innerHTML=chips+(html||'<div class="empty"><h2>Nothing for selected date</h2></div>');
+}
+
+// ── FAILURES ─────────────────────────────────────────────────────────────────
+let activeFailureDateFilter=null;
+function renderFailures(){
+  // Sidebar: platform filter
+  const counts={};
+  D.failures.forEach(f=>{counts[f.platform]=(counts[f.platform]||0)+1;});
+  let s='<div class="stitle">Platform</div>';
+  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderFailures()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${D.failures.length}</span></div>`;
+  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderFailures()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
+  document.getElementById('sidebar').innerHTML=s;
+
+  const filtered=D.failures.filter(f=>!activeFilter||f.platform===activeFilter);
+  if(!filtered.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No failures</h2><p>All uploads succeeded.</p></div>';return;}
+
+  // Group by date
+  const byDate={};
+  const addDate=d=>{if(!byDate[d])byDate[d]=[];};
+  filtered.forEach(f=>{
+    let date='unknown';
+    try{date=f.failedAt?new Date(f.failedAt).toLocaleDateString('en-CA'):'unknown';}catch{}
+    addDate(date);
+    byDate[date].push(f);
+  });
+  const allDates=Object.keys(byDate).filter(d=>d!=='unknown').sort().reverse();
+  if(byDate['unknown']&&byDate['unknown'].length) allDates.push('unknown');
+
+  const chips=`<div class="date-filter">
+    <span class="date-chip${activeFailureDateFilter===null?' active':''}" onclick="activeFailureDateFilter=null;renderFailures()">All dates</span>
+    ${allDates.filter(d=>d!=='unknown').map(d=>`<span class="date-chip${activeFailureDateFilter===d?' active':''}" onclick="activeFailureDateFilter='${d}';renderFailures()">${fmtDate(d)}</span>`).join('')}
+  </div>`;
+
+  const dates=activeFailureDateFilter?[activeFailureDateFilter]:allDates;
+  const html=dates.map(date=>{
+    const list=byDate[date]||[];
+    if(!list.length) return'';
+    const cards=list.map(f=>{
+      return`<div class="card" style="border-left:3px solid #f85149">
+  <div class="card-top">
+    <span class="badge" style="background:#f8514922;color:#f85149">${platIcon(f.platform)}${esc(f.platform)}</span>
+    <span class="ctime">${fmtDateTime(f.failedAt)}</span>
+  </div>
+  ${f.title?`<div class="ctitle">${esc(f.title)}</div>`:''}
+  <div class="cerr">⚠ ${esc(f.error)}</div>
+  <div class="cfooter"><span class="cfile">${esc(f.videoFile)}</span></div>
+</div>`;
+    }).join('');
+    return`<div class="day-group">
+  <div class="day-hdr">
+    <span class="day-date">${fmtDate(date)}</span>
+    <span class="day-cnt" style="color:#f85149;background:#f8514922">✗ ${list.length} failed</span>
+  </div>
+  <div class="grid">${cards}</div>
+</div>`;
+  }).filter(Boolean).join('');
+
+  document.getElementById('main').innerHTML=chips+(html||'<div class="empty"><h2>No failures for selected date</h2></div>');
 }
 
 // ── LOG ───────────────────────────────────────────────────────────────────────

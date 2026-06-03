@@ -98,9 +98,10 @@ public class BlueskyUploadService {
     }
 
     private String getServiceToken(String pdsUrl, String accessToken) throws Exception {
-        // Video uploads go to video.bsky.app — token must be scoped to that service, not the PDS
+        // Token audience must be the user's PDS DID
+        String pdsDid = "did:web:" + pdsUrl.replace("https://", "").replaceAll("/+$", "");
         Request request = new Request.Builder()
-            .url(pdsUrl + "/xrpc/com.atproto.server.getServiceAuth?aud=did:web:video.bsky.app&lxm=app.bsky.video.uploadVideo")
+            .url(pdsUrl + "/xrpc/com.atproto.server.getServiceAuth?aud=" + pdsDid + "&lxm=com.atproto.repo.uploadBlob")
             .header("Authorization", "Bearer " + accessToken)
             .get()
             .build();

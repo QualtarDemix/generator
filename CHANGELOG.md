@@ -5,6 +5,125 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-03 22:xx
+
+### run.sh — Force Run starts immediately (no sleep)
+- Force Run was setting `MANUAL_RUN=0` so `run.sh` treated it as scheduled and slept up to 8 min before starting. Fixed: `IS_MANUAL=true` when `FORCE_BUDGET=1` so download and upload sleep is skipped.
+
+### Force Run — 1 video per platform per run; correct in-progress label
+- Force Run and Run Now both cap each platform at **1 upload per run**. Different videos can go to different platforms, but no platform receives more than 1 video in a single manual/force run.
+- Budget filter replaced: `IS_MANUAL || FORCE_BUDGET` → `runCounts.get(p) >= 1` (skip platform if already used this run). Scheduled runs still use `perRunMax` from config.
+- Dashboard status bar shows "⚡ Force Run in progress…" in amber when a force run is active (lock file contains `force`).
+- Force Run button shows "⚡ Force Run in progress..." while running.
+
+### Force Run — now processes all videos like a scheduled run (not 1-video manual)
+- **Root cause**: Force Run was setting `FORCE=1` → `MANUAL_RUN=1` → `IS_MANUAL=true` → only 1 video processed total. With source exclusion + exclusive siblings (youtube-short blocks youtube-video), only ~4 platforms got coverage out of 8.
+- **Fix**: Force Run no longer sets `FORCE=1`. Instead sets only `FORCE_BUDGET=1`. `smart_run.sh` detects `FORCE_BUDGET=1` as a new `force` run type — skips all gap/budget checks but sets `MANUAL_RUN=0` so the orchestrator processes all videos like a scheduled run.
+- Run Now still sets `FORCE=1` → `MANUAL_RUN=1` → 1 video only.
+
+### Orchestrator — fixed duplicate uploads to same YouTube/Facebook channel (in-loop re-check)
+- **Root cause**: candidates list is built once before the upload loop. After uploading to `youtube-short`, `youtube-video` was still in the list — the EXCLUSIVE sibling check only ran at candidates-build time, not inside the loop. Same issue for `facebook-reel` / `facebook-video`. Force Run exposed this because it bypasses per-run caps that previously masked it.
+- **Fix**: added `isUploaded` re-check at the top of the upload loop. If a previous upload in the same loop marked a sibling as uploaded, that platform is skipped immediately.
+
+### Orchestrator — pool pre-flight check before uploads
+- Before any upload starts, prints per-platform eligibility: how many videos are available vs how many are still needed for today's budget.
+- Each video is checked against all filters: already uploaded, too long (duration), too large (Mastodon 95 MB), previously failed on that platform, source exclusion.
+- Status shown per platform: `✓` (enough), `⚠ SHORT` (fewer eligible than needed), `⚠ NONE` (nothing available). Breakdown of why videos were excluded shown inline.
+- Respects `forcePlatforms` — only shows selected platforms when a platform filter is active.
+
+### Orchestrator — Mastodon file size pre-check
+- Mastodon rejects videos > 95 MB. Was attempting upload and failing with an error. Now checks file size before adding Mastodon to candidates — skipped pre-emptively with log message `Skipping mastodon — file is X MB (> 95 MB limit)`.
+
+### Orchestrator — Bluesky skip previously-failed videos
+- Some Dailymotion videos (unusual encoding) pass ffmpeg re-encode but fail Bluesky's `JOB_STATE_SCANNED → JOB_STATE_FAILED` processing pipeline. Were being retried on every run indefinitely.
+- Added `hasFailed(videoFile, platform)` to `SimpleTracker`. If a video has previously failed on Bluesky, it is permanently skipped for that file.
+
+### Orchestrator — platform selection restricts to selected platforms only
+- `TARGET_PLATFORMS=bluesky` was adding forced platforms to the front of the candidates list but still uploading to all other available platforms.
+- Fixed: when `forcePlatforms` is set, candidates list starts from only those platforms instead of all uploaders. Entire forced-platform re-add block removed.
+
+### Dashboard — per-slot bar coloring (success/fail per upload)
+- Budget bar now renders individual slots (one per daily limit slot) instead of one solid block. Each slot is independently colored: success = green/blue/amber, failed = red, empty = dark grey.
+- Java `/api/stats` now returns `todaySequence` — ordered array of `"ok"/"fail"` per platform, built by merging upload + failure timestamps and sorting chronologically.
+- `platCard()` JS rewritten to render individual slot `div`s with a 2px gap between them.
+
+### Bluesky — fixed service token `lxm` claim
+- Service token was requested with `lxm=app.bsky.video.uploadVideo`. Bluesky's video service requires `lxm=com.atproto.repo.uploadBlob`. Fixed — Bluesky uploads now succeed.
+
+---
+
+## 2026-06-03 17:xx
+
+### Orchestrator — duration-aware platform assignment
+- **Root cause**: Dailymotion trending includes 5–30 min videos. These were being assigned to `youtube-short` (60s max), `instagram-reel` (90s max), `facebook-reel` (60s max) — uploads would fail or silently truncate.
+- Added `PLATFORM_MAX_SECS` map: `youtube-short=60`, `instagram-reel=90`, `facebook-reel=60`. Long-form platforms have no cap.
+- OrchestratorMain reads `durationSeconds` from metadata. For Bluesky videos (API doesn't report duration), falls back to `ffprobe` on the downloaded file.
+- Candidates list filtered: short-form platforms removed if video duration exceeds their limit.
+- Duration unknown (0) → all platforms allowed (Bluesky viral clips are always short).
+- Forced platforms also respect duration limits (except in Force Run mode).
+- Logs: `Duration: Xs` and `Skipping N short-form platform(s) — video is Xs`.
+
+---
+
+## 2026-06-03 16:xx
+
+### Dashboard — Force Run button (bypasses daily budget)
+- New ⚡ Force Run button (amber/orange) next to Run Now. Ignores daily upload limits — useful when budget is filled but you still want to push.
+- Dashboard passes `force_budget=1` query param → `runNow()` sets `FORCE_BUDGET=1` env var → `run.sh` passes `-Dforce.budget=true` → OrchestratorMain skips `dailyMax` check.
+- Log shows `⚡ FORCE_BUDGET=true — daily limits bypassed` at run start.
+
+### Instagram — re-encode video before upload (fixes error 2207076)
+- Was serving raw downloaded video directly to Instagram. Error 2207076 = unsupported video format.
+- Now re-encodes to H.264/AAC/yuv420p/faststart (max 60s, 3 Mbit/s) before serving via ngrok — same approach as Bluesky.
+- Added `resolveBin()` helper for launchd PATH compatibility.
+- Temp file cleaned up in `finally` block.
+
+### Dashboard — consistent card grid format across all tabs
+- Today and History tabs now use the same `card` grid style as Uploads, Downloads, and Failures.
+- Replaced `history-row` blocks inside both tabs with `<div class="grid">` + `.card` components.
+- Downloads columns now show source badge, title, author, engagement, upload status badges — identical to Downloads tab cards.
+
+---
+
+## 2026-06-03 15:xx
+
+### Dashboard — Failures tab restored, badge moved, consistent tab format
+- **Failures tab restored** alongside new Uploads tab (user: "don't replace failures tab just a new upload tab").
+- Failure count badge moved from Uploads tab to Failures tab.
+- Failures tab uses same format as Uploads/Downloads: date filter chips + platform sidebar + card grid with red left border.
+- `switchTab()` now resets `activeFailureDateFilter` alongside other filters.
+- `render()` routes `failures` → `renderFailures()`.
+
+### Bluesky — fixed token audience (again)
+- After fixing to `did:web:video.bsky.app`, getting new error: audience should be the user's PDS DID.
+- `getServiceToken()` now derives PDS DID from `pdsUrl`: `"did:web:" + pdsUrl.replace("https://", "")`.
+- Trailing slashes stripped to avoid malformed DIDs.
+
+### Orchestrator — final log message shows succeeded + failed counts
+- Was: `Done. Total uploads this run: X`
+- Now: `Done. X succeeded · Y failed`
+
+---
+
+## 2026-06-03 14:xx
+
+### Dashboard — Uploads tab, Downloads date grouping, inline failures
+- **New Uploads tab** replaces the separate Failures tab. Shows every upload attempt (success + failure) grouped by date with date filter chips. Green border = success, red border = failed with exact error reason.
+- **Downloads tab** now groups by date with date chips (Today always visible). Failed downloads (no file saved) shown with red left border + error message.
+- **Today tab** shows failures inline in the Uploads column — red border, platform badge, error reason. Summary shows `X downloaded · Y uploaded · Z failed`.
+- New `/api/activity` backend endpoint merges `upload_log` successes + failures into a single date-grouped feed.
+
+### Dashboard — scheduler-aware Next Run display
+- "Next Run" stat and run status bar now show `—` / `Scheduler OFF` when launchd job is not running, instead of showing a meaningless countdown.
+
+### Humanizer — light editing instead of full rewrite
+- Was rewriting titles/descriptions from scratch. Now keeps original text intact (max 20% changed), original hashtags always preserved, adds 2-3 trending tags only if they fit. One small engagement tweak per post rotated from 6 options. Temperature 1.0 → 0.5.
+
+### Description styles — 16 varied formats (later reverted to light-edit approach above)
+- Added 16 style variants covering fragments, voice note, reddit tone, bullets, true crime, deadpan, hot take, breaking news, etc. Reverted in favour of lighter editing since videos are already viral.
+
+---
+
 ## 2026-06-03 13:14
 
 ### Downloader — skip already-downloaded videos (no more re-downloads)

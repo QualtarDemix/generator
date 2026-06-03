@@ -18,31 +18,22 @@ JAVA="java"
 
 cd "$SCRIPT_DIR"
 
-if [ ! -f "$JAR" ]; then
-    echo "JAR not found. Building..."
-    mvn clean package -q
+if [ ! -f "$JAR" ] || find "$SCRIPT_DIR/src" -name "*.java" -newer "$JAR" | grep -q .; then
+    echo "=== Building... ==="
+    mvn package -q -DskipTests
 fi
 
 MODE="${1:-all}"
 
-# Manual run: TTY or MANUAL_RUN=1 from smart_run.sh / dashboard
-if [ -t 0 ] || [ "${MANUAL_RUN:-0}" = "1" ]; then
+# Manual/Force run: skip sleeps for TTY, MANUAL_RUN=1, or FORCE_BUDGET=1
+if [ -t 0 ] || [ "${MANUAL_RUN:-0}" = "1" ] || [ "${FORCE_BUDGET:-0}" = "1" ]; then
     IS_MANUAL=true
 else
     IS_MANUAL=false
 fi
 
-DOWNLOAD_MARKER="$SCRIPT_DIR/media/.downloaded_today"
-
-already_downloaded_today() {
-    [ -f "$DOWNLOAD_MARKER" ] && [ "$(cat "$DOWNLOAD_MARKER")" = "$(date +%Y-%m-%d)" ]
-}
 
 download() {
-    if already_downloaded_today; then
-        echo "=== Skipping download — already downloaded today ==="
-        return 0
-    fi
     echo "=== Downloading viral videos ==="
     if [ "$IS_MANUAL" = false ]; then
         SLEEP_SEC=$(( RANDOM % 300 ))
@@ -50,8 +41,6 @@ download() {
         sleep "$SLEEP_SEC"
     fi
     $JAVA -cp "$JAR" com.generator.DownloadMain
-    mkdir -p "$SCRIPT_DIR/media"
-    date +%Y-%m-%d > "$DOWNLOAD_MARKER"
 }
 
 upload() {
@@ -65,7 +54,9 @@ upload() {
     [ "$IS_MANUAL" = true ] && MANUAL_FLAG="-Dmanual=true"
     TARGET_FLAG=""
     [ -n "${TARGET_PLATFORMS:-}" ] && TARGET_FLAG="-Dtarget.platforms=${TARGET_PLATFORMS}"
-    $JAVA $MANUAL_FLAG $TARGET_FLAG -cp "$JAR" com.generator.OrchestratorMain
+    BUDGET_FLAG=""
+    [ "${FORCE_BUDGET:-0}" = "1" ] && BUDGET_FLAG="-Dforce.budget=true"
+    $JAVA $MANUAL_FLAG $TARGET_FLAG $BUDGET_FLAG -cp "$JAR" com.generator.OrchestratorMain
 }
 
 case "$MODE" in

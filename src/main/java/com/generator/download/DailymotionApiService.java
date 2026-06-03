@@ -32,7 +32,11 @@ public class DailymotionApiService {
     }
 
     public List<VideoPost> getTop10TrendingVideos() throws Exception {
-        String url = API_BASE + "/videos?sort=trending&limit=20&fields=" + FIELDS;
+        return getTrendingVideos(40);
+    }
+
+    public List<VideoPost> getTrendingVideos(int limit) throws Exception {
+        String url = API_BASE + "/videos?sort=trending&limit=" + Math.min(100, limit) + "&fields=" + FIELDS;
 
         System.out.println("Fetching Dailymotion trending videos...");
 

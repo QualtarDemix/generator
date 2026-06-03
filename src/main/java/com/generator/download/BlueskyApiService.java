@@ -29,11 +29,15 @@ public class BlueskyApiService {
     }
 
     public List<VideoPost> getTop10ViralVideos() throws Exception {
+        return getViralVideos(30);
+    }
+
+    public List<VideoPost> getViralVideos(int maxResults) throws Exception {
         List<VideoPost> videoPosts = new ArrayList<>();
         String cursor = null;
         int maxPages = 10;
 
-        for (int page = 1; page <= maxPages && videoPosts.size() < 50; page++) {
+        for (int page = 1; page <= maxPages && videoPosts.size() < maxResults * 3; page++) {
             String url = AppConfig.BLUESKY_API_BASE_URL + "/app.bsky.feed.getFeed"
                 + "?feed=" + URLEncoder.encode(WHATS_HOT_FEED, StandardCharsets.UTF_8)
                 + "&limit=" + AppConfig.BLUESKY_PAGE_SIZE;
@@ -97,7 +101,7 @@ public class BlueskyApiService {
 
         return videoPosts.stream()
             .sorted(Comparator.comparingInt(VideoPost::engagementScore).reversed())
-            .limit(12)
+            .limit(maxResults)
             .toList();
     }
 

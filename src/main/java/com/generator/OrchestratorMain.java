@@ -24,7 +24,8 @@ import java.util.*;
  */
 public class OrchestratorMain {
 
-    static final boolean IS_MANUAL   = "true".equals(System.getProperty("manual"));
+    static final boolean IS_MANUAL    = "true".equals(System.getProperty("manual"));
+    static final boolean FORCE_BUDGET = "true".equals(System.getProperty("force.budget"));
     static final int MIN_VIDEOS   = IS_MANUAL ? 1 : 4;
     static final int MAX_VIDEOS   = IS_MANUAL ? 1 : 9;
     static final int DELAY_MIN_MS = IS_MANUAL ? 0 : 25_000;
@@ -41,6 +42,16 @@ public class OrchestratorMain {
         "dailymotion",    new PlatformConfig(12, 4),
         "bluesky",        new PlatformConfig(25, 7),
         "mastodon",       new PlatformConfig(15, 5)
+    );
+
+    // Maximum video duration (seconds) accepted per platform.
+    // Short-form platforms reject anything over their limit.
+    // Long-form platforms (youtube-video, facebook-video, dailymotion, mastodon) have no cap here;
+    // Bluesky truncates at re-encode time (175s) so no pre-check needed.
+    static final Map<String, Integer> PLATFORM_MAX_SECS = Map.of(
+        "youtube-short",  60,
+        "instagram-reel", 90,
+        "facebook-reel",  60
     );
 
     @FunctionalInterface
@@ -98,18 +109,63 @@ public class OrchestratorMain {
             System.out.println("  Forced platforms: " + forcePlatforms);
         }
 
+        if (FORCE_BUDGET) System.out.println("  ⚡ FORCE_BUDGET=true — daily limits bypassed");
         printDailyBudget(tracker);
 
         String trendingHashtags = trending.getTrendingHashtags();
         System.out.println("Trending: " + trendingHashtags + "\n");
 
+        // ── Pool pre-flight ───────────────────────────────────────────────────
+        System.out.println("  Pool check (eligible videos per platform):");
+        for (String platform : uploaders.keySet()) {
+            if (!forcePlatforms.isEmpty() && !forcePlatforms.contains(platform)) continue;
+            int eligible = 0;
+            int tooLarge = 0, tooLong = 0, alreadyUploaded = 0, prevFailed = 0, overBudget = 0;
+            int remaining = FORCE_BUDGET ? Integer.MAX_VALUE
+                    : Math.max(0, (PLATFORM_LIMITS.containsKey(platform) ? PLATFORM_LIMITS.get(platform).dailyMax() : 0) - tracker.countToday(platform));
+            for (String src : List.of("bluesky", "dailymotion")) {
+                if (platform.equals(src)) continue; // source exclusion
+                Path meta = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
+                if (!Files.exists(meta)) continue;
+                JsonNode videos = mapper.readTree(meta.toFile());
+                for (JsonNode v : videos) {
+                    String file = v.path("downloadedFile").asText("");
+                    if (file.isEmpty()) continue;
+                    Path vp = Path.of(AppConfig.VIRAL_REELS_DIR, src, file);
+                    if (!Files.exists(vp)) continue;
+                    if (tracker.isUploaded(file, platform)) { alreadyUploaded++; continue; }
+                    if (!FORCE_BUDGET && tracker.countToday(platform) >= (PLATFORM_LIMITS.containsKey(platform) ? PLATFORM_LIMITS.get(platform).dailyMax() : 0)) { overBudget++; continue; }
+                    if (tracker.hasFailed(file, platform)) { prevFailed++; continue; }
+                    int dur = v.path("durationSeconds").asInt(0);
+                    if (dur <= 0) dur = probeDuration(vp);
+                    Integer maxSec = PLATFORM_MAX_SECS.get(platform);
+                    if (maxSec != null && dur > 0 && dur > maxSec) { tooLong++; continue; }
+                    if ("mastodon".equals(platform) && vp.toFile().length() > 95L * 1024 * 1024) { tooLarge++; continue; }
+                    eligible++;
+                }
+            }
+            String issues = "";
+            if (alreadyUploaded > 0) issues += " " + alreadyUploaded + " uploaded";
+            if (tooLong > 0)         issues += " " + tooLong + " too-long";
+            if (tooLarge > 0)        issues += " " + tooLarge + " too-large";
+            if (prevFailed > 0)      issues += " " + prevFailed + " prev-failed";
+            if (overBudget > 0)      issues += " budget-full";
+            String remainStr = remaining == Integer.MAX_VALUE ? "∞" : String.valueOf(remaining);
+            String status = eligible == 0 ? "⚠ NONE" : eligible < remaining ? "⚠ SHORT" : "✓";
+            System.out.printf("    %-16s %s  %d eligible / %s needed%s%n", platform, status, eligible, remainStr, issues);
+        }
+        System.out.println();
+
         Map<String, Integer> runCounts = new HashMap<>();
         int totalUploaded = 0;
+        int totalVideosProcessed = 0;
         // per-platform tracking for final summary: platform -> list of "title" or "title: error"
         Map<String, List<String>> runSuccesses = new LinkedHashMap<>();
         Map<String, List<String>> runFailures  = new LinkedHashMap<>();
 
         for (String source : List.of("bluesky", "dailymotion")) {
+            // Manual / Force Run: stop after the first video across all sources
+            if (IS_MANUAL && totalVideosProcessed >= 1) break;
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) {
                 System.out.println("[" + source + "] metadata.json not found — run the downloader first.");
@@ -146,52 +202,73 @@ public class OrchestratorMain {
                 List<String> origTags = new ArrayList<>();
                 for (JsonNode ht : video.path("hashtags")) origTags.add(ht.asText());
 
+                // Determine actual video duration — use metadata if present, else probe file
+                int durationSec = video.path("durationSeconds").asInt(0);
+                if (durationSec <= 0) durationSec = probeDuration(videoPath);
+
                 System.out.println("\n  File:           " + downloadedFile);
+                System.out.println("  Duration:       " + (durationSec > 0 ? durationSec + "s" : "unknown"));
                 System.out.println("  Original title: " + origTitle);
 
                 HumanizedMeta meta = humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags);
                 System.out.println("  Humanized:      " + meta.title());
 
-                List<String> candidates = new ArrayList<>(uploaders.keySet());
+                // If specific platforms were selected, restrict to only those; otherwise use all
+                List<String> candidates = forcePlatforms.isEmpty()
+                        ? new ArrayList<>(uploaders.keySet())
+                        : new ArrayList<>(forcePlatforms);
                 candidates.remove(source);
                 candidates.removeIf(p -> tracker.isUploaded(downloadedFile, p));
+
+                // File size — used for platform-specific size limits
+                long fileSizeBytes = videoPath.toFile().length();
+
+                // Duration filtering: remove short-form platforms if video is too long
+                // If duration is unknown (0) we allow all platforms — Bluesky clips are always short
+                if (durationSec > 0) {
+                    final int dur = durationSec;
+                    candidates.removeIf(p -> {
+                        Integer maxSec = PLATFORM_MAX_SECS.get(p);
+                        return maxSec != null && dur > maxSec;
+                    });
+                    long removedShort = PLATFORM_MAX_SECS.entrySet().stream()
+                        .filter(e -> dur > e.getValue()).count();
+                    if (removedShort > 0)
+                        System.out.println("  Skipping " + removedShort + " short-form platform(s) — video is " + dur + "s");
+                }
+
+                // Mastodon: skip if file > 95 MB
+                if (candidates.contains("mastodon") && fileSizeBytes > 95L * 1024 * 1024) {
+                    candidates.remove("mastodon");
+                    System.out.println("  Skipping mastodon — file is " + (fileSizeBytes / 1024 / 1024) + " MB (> 95 MB limit)");
+                }
+
+                // Bluesky: skip if this file has already failed on Bluesky before
+                if (candidates.contains("bluesky") && tracker.hasFailed(downloadedFile, "bluesky")) {
+                    candidates.remove("bluesky");
+                    System.out.println("  Skipping bluesky — previously failed for this video");
+                }
                 candidates.removeIf(p -> {
+                    // Manual and Force Run: max 1 upload per platform per run
+                    if (IS_MANUAL || FORCE_BUDGET) return runCounts.getOrDefault(p, 0) >= 1;
                     PlatformConfig cfg = PLATFORM_LIMITS.get(p);
                     if (cfg == null) return false;
-                    if (tracker.countToday(p) >= cfg.dailyMax()) return true;  // always respect daily budget
-                    if (IS_MANUAL) return false;                                // manual: skip per-run cap only
+                    if (tracker.countToday(p) >= cfg.dailyMax()) return true;   // hard daily ceiling
                     return runCounts.getOrDefault(p, 0) >= cfg.perRunMax();
                 });
-
-                // Forced platforms: re-add if eligible (within daily budget, not same source, not already uploaded)
-                // They go to the front so they're attempted first
-                if (!forcePlatforms.isEmpty()) {
-                    List<String> extra = new ArrayList<>();
-                    for (String fp : forcePlatforms) {
-                        if (!candidates.contains(fp) && !fp.equals(source)
-                                && !tracker.isUploaded(downloadedFile, fp)) {
-                            PlatformConfig cfg = PLATFORM_LIMITS.get(fp);
-                            if (cfg == null || tracker.countToday(fp) < cfg.dailyMax()) {
-                                extra.add(fp);
-                            }
-                        }
-                    }
-                    candidates.addAll(0, extra);
-                }
 
                 if (candidates.isEmpty()) {
                     System.out.println("  No available platforms (all capped or uploaded), skipping.");
                     continue;
                 }
 
-                // Shuffle, but keep forced platforms at the front
-                List<String> forced = candidates.stream().filter(forcePlatforms::contains).toList();
-                List<String> rest   = candidates.stream().filter(p -> !forcePlatforms.contains(p)).collect(java.util.stream.Collectors.toList());
-                Collections.shuffle(rest, rnd);
-                candidates.clear(); candidates.addAll(forced); candidates.addAll(rest);
+                Collections.shuffle(candidates, rnd);
                 System.out.println("  Platforms available: " + candidates);
 
                 for (String platform : candidates) {
+                    // Re-check: a previous upload in this loop may have marked a sibling as uploaded
+                    if (tracker.isUploaded(downloadedFile, platform)) continue;
+
                     int delaySec = (DELAY_MIN_MS + rnd.nextInt(DELAY_MAX_MS - DELAY_MIN_MS)) / 1000;
                     System.out.printf("  [%s] waiting %ds...%n", platform, delaySec);
                     Thread.sleep((long) delaySec * 1000);
@@ -215,11 +292,13 @@ public class OrchestratorMain {
                         break;
                     }
                 }
+                totalVideosProcessed++;
             }
         }
 
+        int totalFailed = runFailures.values().stream().mapToInt(List::size).sum();
         System.out.println("\n" + "=".repeat(60));
-        System.out.println("  Done. Total uploads this run: " + totalUploaded);
+        System.out.println("  Done. " + totalUploaded + " succeeded · " + totalFailed + " failed");
 
         // Per-platform summary
         Set<String> allPlatforms = new LinkedHashSet<>();
@@ -244,6 +323,32 @@ public class OrchestratorMain {
         printDailyBudget(tracker);
         System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
         System.out.println("=".repeat(60));
+    }
+
+    /** Probe actual video duration with ffprobe; returns 0 on failure. */
+    private static int probeDuration(Path videoPath) {
+        try {
+            String ffprobe = resolveBin("ffprobe");
+            ProcessBuilder pb = new ProcessBuilder(ffprobe,
+                "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                videoPath.toAbsolutePath().toString());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            p.waitFor();
+            return (int) Double.parseDouble(out);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static String resolveBin(String name) {
+        for (String prefix : new String[]{"/opt/homebrew/bin/", "/usr/local/bin/"}) {
+            java.io.File f = new java.io.File(prefix + name);
+            if (f.canExecute()) return f.getAbsolutePath();
+        }
+        return name;
     }
 
     private static void printDailyBudget(SimpleTracker tracker) {
@@ -314,6 +419,15 @@ public class OrchestratorMain {
 
         int countToday(String platform) {
             return log.path("daily").path(today).path(platform).asInt(0);
+        }
+
+        boolean hasFailed(String videoFile, String platform) {
+            JsonNode entries = log.path("failures").path(videoFile);
+            if (!entries.isArray()) return false;
+            for (JsonNode n : entries) {
+                if (platform.equals(n.path("platform").asText(""))) return true;
+            }
+            return false;
         }
 
         void markFailed(String videoFile, String platform, String title, String error) throws Exception {

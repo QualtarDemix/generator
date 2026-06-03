@@ -88,7 +88,11 @@ except:
 }
 
 # ── Detect run type ───────────────────────────────────────────────────────────
-if [ -t 0 ] || [ "${FORCE:-0}" = "1" ]; then
+if [ "${FORCE_BUDGET:-0}" = "1" ]; then
+    RUN_TYPE="force"
+    export MANUAL_RUN=0
+    log "⚡ Force run — skipping all checks, processing all videos"
+elif [ -t 0 ] || [ "${FORCE:-0}" = "1" ]; then
     RUN_TYPE="manual"
     export MANUAL_RUN=1
     log "👤 Manual run — skipping all checks"
@@ -102,7 +106,7 @@ else
 fi
 
 # ── Checks (not manual) ───────────────────────────────────────────────────────
-if [ "$RUN_TYPE" != "manual" ]; then
+if [ "$RUN_TYPE" != "manual" ] && [ "$RUN_TYPE" != "force" ]; then
     if [ "$(all_budgets_full)" = "true" ]; then
         log "✅ All platform budgets filled for today — skipping."
         exit 0
@@ -151,14 +155,10 @@ printf "%s\n%s\n%s\n%s\n" "$today" "$new_runs" "$last_ts" "$next_gap_min" > "$ST
 
 cd "$SCRIPT_DIR"
 
-# First run of the day → download fresh videos + upload; subsequent → upload only
-if [ "$runs_today" -eq 0 ]; then
-    MODE="all"
-    log "📥 First run of the day — downloading fresh videos + uploading"
-else
-    MODE="upload"
-    log "📤 Using today's downloaded videos — uploading only"
-fi
+# Always download + upload — downloader skips already-cached postIds automatically
+MODE="all"
+log "📥 Downloading fresh trending videos…"
+log "📤 Uploading to platforms…"
 
 run_start=$now
 ./run.sh "$MODE" 2>&1 | while IFS= read -r line; do
