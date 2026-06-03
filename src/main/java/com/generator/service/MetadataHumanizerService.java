@@ -30,77 +30,52 @@ public class MetadataHumanizerService {
         }
     }
 
-    private static final String[][] DESCRIPTION_STYLES = {
-        // {style instruction, hashtag placement}
-
-        // Reaction-first formats
-        {"ONE sentence only. Make it punchy, specific, memorable. No filler words.", "end"},
-        {"Write it like a voice note — run-on sentences, no punctuation except commas, like you're talking fast.", "inline"},
-        {"Use all lowercase. 3-5 word fragments only. No full sentences. Staccato rhythm.", "end"},
-        {"React like you just showed this to your group chat. Casual, a bit chaotic, max 2 sentences.", "inline"},
-        {"Write like a Reddit comment — dry, slightly sarcastic, ends with a genuine observation.", "end"},
-
-        // Question-led formats
-        {"Open with a question no one asked but everyone's thinking. One sentence answer after.", "end"},
-        {"Three questions. No answers. Leave the viewer thinking.", "end"},
-        {"Ask one very specific weird question about the video, then answer it bluntly in one sentence.", "end"},
-
-        // Story/narrative formats
-        {"Tell it in 3 bullet points: what happened · why it matters · your take. Bullet symbol •", "end"},
-        {"Write like a true crime podcast intro — dramatic but factual, 2 sentences, leaves you wanting more.", "end"},
-        {"Start mid-story as if the viewer already knows part of it. 'so anyway' or 'turns out' as opener.", "inline"},
-        {"One sentence setup. One sentence punchline. That's it.", "end"},
-
-        // Unusual voice formats
-        {"Write like you're explaining this to someone who just woke up from a coma. Simple, direct, a little bewildered.", "end"},
-        {"Extremely understated. Describe something wild as if it's completely normal. Deadpan.", "end"},
-        {"Write a hot take. One bold controversial-sounding opinion about the video in 1-2 sentences.", "end"},
-        {"Copy the energy of a breaking news caption — short, factual, slightly alarming.", "end"},
+    // Small tweaks to apply to the description — rotate through these
+    private static final String[] DESC_TWEAKS = {
+        "Add one short punchy sentence at the end that makes people want to comment.",
+        "Add one rhetorical question at the end that sparks debate.",
+        "Add one sentence at the start that hooks the reader before the original text.",
+        "Make the first sentence slightly more dramatic without changing the facts.",
+        "End with a one-word or two-word kicker on its own line (e.g. 'insane.' or 'no words.').",
+        "Add a relatable reaction line at the end, like something you'd say out loud watching this.",
     };
 
     private HumanizedMeta callGroq(String title, String desc,
                                     List<String> tags, String trendingHashtags) throws Exception {
         String tagHint = tags.isEmpty() ? "none" : String.join(", ", tags);
-
-        String[] style = DESCRIPTION_STYLES[new Random().nextInt(DESCRIPTION_STYLES.length)];
-        String styleInstruction = style[0];
-        String hashtagPlacement = style[1];
-        String hashtagNote = hashtagPlacement.equals("inline")
-            ? "Weave 2-3 of the most relevant hashtags naturally at the end of sentences or after key words inside the description text itself. Put the rest in the hashtags field."
-            : "Keep all hashtags out of the description — put them in the hashtags field only.";
+        String tweak = DESC_TWEAKS[new Random().nextInt(DESC_TWEAKS.length)];
 
         String prompt = """
-            Rewrite this video's title, caption, and hashtags so it sounds like a REAL PERSON casually sharing a video they found — not a brand, bot, or marketer.
+            This video went viral. Your job is LIGHT EDITING only — preserve the original voice, language, and meaning. Do NOT rewrite from scratch.
 
             Original title: %s
             Original description: %s
-            Original tags: %s
-            Trending hashtags to consider: %s
+            Original hashtags: %s
+            Trending hashtags to consider adding: %s
 
-            Rules for the title (max 80 chars):
-            - Punchy, curiosity-driven, like something you'd text a friend
-            - No corporate phrases ("check out", "amazing", "incredible journey", etc.)
-            - Can start with a lowercase word for authenticity
-            - Occasional rhetorical question works well
+            Instructions:
 
-            Rules for the description — use THIS specific style for this video:
-            %s
-            - DO NOT say "check this out" or "follow for more"
-            - %s
+            Title — tweak only if needed (max 80 chars):
+            - Keep it close to the original. Only change if it has obvious spam words or is too long.
+            - Do not add corporate or clickbait phrases.
 
-            Rules for hashtags (pick 5-8 relevant ones, as a single space-separated string with # prefix):
-            - Mix 2-3 from original tags (if relevant)
-            - Mix 2-3 from trending
-            - Add 1-2 generic engagement tags like #fyp #viral #trending
+            Description — KEEP the original text mostly intact:
+            - Preserve the original wording, tone, and language.
+            - One small change only: %s
+            - Do NOT rewrite the whole thing. Max 20%% changed.
+            - Do not add "check this out", "follow for more", or any call to action.
+
+            Hashtags — keep original tags, add 2-3 from trending if relevant (space-separated with # prefix, 6-10 total):
+            - Always keep the original hashtags.
+            - Only add trending ones that genuinely fit the content.
 
             Respond ONLY in this exact JSON, nothing else:
             {"title": "...", "description": "...", "hashtags": "..."}
-            """.formatted(title, desc != null ? desc : title, tagHint, trendingHashtags,
-                          styleInstruction, hashtagNote);
+            """.formatted(title, desc != null ? desc : title, tagHint, trendingHashtags, tweak);
 
         String body = mapper.writeValueAsString(mapper.createObjectNode()
             .put("model", AppConfig.GROQ_MODEL)
-            .put("temperature", 1.0)
+            .put("temperature", 0.5)
             .put("max_tokens", 400)
             .set("messages", mapper.createArrayNode()
                 .add(mapper.createObjectNode()
