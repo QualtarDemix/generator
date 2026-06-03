@@ -752,7 +752,7 @@ function updateRunStatus(){
 
   if(!s.lastRunTs){
     dot.className='run-dot idle';
-    status.textContent='No runs yet today — scheduler will start at 8:00am';
+    status.textContent='No runs yet today — scheduler runs 24/7, next check within the hour';
     return;
   }
 
