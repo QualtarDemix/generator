@@ -7,6 +7,11 @@ Format: `[date] area — what changed and why`
 
 ## 2026-06-03
 
+### Orchestrator — fixed duplicate uploads to same YouTube/Facebook channel
+- **Root cause**: `isUploaded()` only matched exact platform names and legacy names. If a video was uploaded as `youtube-short`, checking `isUploaded(file, "youtube-video")` returned false, so the same video got uploaded again as a regular video — appearing twice on the channel.
+- **Fix**: added `EXCLUSIVE` map: `youtube-short` ↔ `youtube-video` and `facebook-reel` ↔ `facebook-video` block each other. Once a video is uploaded to either variant of a platform's channel, the sibling variant is skipped.
+- Same video can still go to completely different platforms (Bluesky, Dailymotion, etc.).
+
 ### Dashboard — platform filter works on downloads, all badges are clickable links
 - **Platform filter (left sidebar) now filters downloads** by which platforms the video was uploaded to, instead of hiding all downloads when a filter is active.
 - **Download source badge is now a clickable link** to the original post:

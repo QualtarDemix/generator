@@ -288,14 +288,26 @@ public class OrchestratorMain {
             "youtube-video",  "youtube"
         );
 
+        // Platforms that share the same channel — uploading to any one blocks the others.
+        // Prevents the same video appearing twice on the same account (e.g. as both a
+        // Short and a regular video, or as both a Reel and a regular Facebook video).
+        private static final Map<String, Set<String>> EXCLUSIVE = Map.of(
+            "youtube-short",  Set.of("youtube-video", "youtube"),
+            "youtube-video",  Set.of("youtube-short", "youtube"),
+            "facebook-reel",  Set.of("facebook-video", "facebook"),
+            "facebook-video", Set.of("facebook-reel",  "facebook")
+        );
+
         boolean isUploaded(String videoFile, String platform) {
             JsonNode uploads = log.path("uploads").path(videoFile);
             if (!uploads.isArray()) return false;
             String legacy = LEGACY.get(platform);
+            Set<String> exclusives = EXCLUSIVE.getOrDefault(platform, Set.of());
             for (JsonNode n : uploads) {
                 String p = n.isTextual() ? n.asText() : n.path("platform").asText();
-                if (p.equals(platform)) return true;
-                if (legacy != null && p.equals(legacy)) return true;
+                if (p.equals(platform))                 return true;  // exact match
+                if (legacy != null && p.equals(legacy)) return true;  // legacy name match
+                if (exclusives.contains(p))             return true;  // sibling on same channel — skip
             }
             return false;
         }
