@@ -538,7 +538,7 @@ span.dim{color:#484f58}
   <div class="stat"><div class="lbl">All Time</div><div class="val" id="sAll">—</div><div class="sub">uploads</div></div>
   <div class="stat warn"><div class="lbl">Failures</div><div class="val" id="sFail">—</div><div class="sub">total</div></div>
   <div class="stat"><div class="lbl">Runs Today</div><div class="val" id="sRuns">—</div><div class="sub" id="sRunsSub">of 3</div></div>
-  <div class="stat"><div class="lbl">Next Run</div><div class="val" id="sNext" style="font-size:18px">—</div><div class="sub">scheduled</div></div>
+  <div class="stat"><div class="lbl">Next Run</div><div class="val" id="sNext" style="font-size:18px">—</div><div class="sub" id="sNextLbl">scheduled</div></div>
 </div>
 
 <div class="progress-section">
@@ -578,6 +578,7 @@ let D={uploads:[],history:[],downloads:[],failures:[],stats:{}};
 let activeTab='today';
 let activeFilter=null;
 let activeDateFilter=null;
+let cronRunning=false;
 
 function esc(s){if(!s)return'';return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function fmtTime(iso){if(!iso)return'';try{return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch{return '';}}
@@ -588,6 +589,7 @@ function fmtCountdown(ts){if(!ts)return'—';const diff=ts*1000-Date.now();if(di
 
 async function updateCronStatus(){
   const r=await fetch('/api/cron/status').then(r=>r.json()).catch(()=>({running:false}));
+  cronRunning=r.running;
   const badge=document.getElementById('cronBadge');
   const toggle=document.getElementById('cronToggle');
   if(r.running){
@@ -675,7 +677,8 @@ function updateStats(){
   document.getElementById('sAll').textContent=s.totalAll??'—';
   document.getElementById('sFail').textContent=s.failures??'—';
   document.getElementById('sRuns').textContent=(s.runsToday??'—');
-  document.getElementById('sNext').textContent=fmtCountdown(s.nextRunTs);
+  document.getElementById('sNext').textContent=cronRunning&&s.nextRunTs?fmtCountdown(s.nextRunTs):'—';
+  document.getElementById('sNextLbl').textContent=cronRunning?'next run':'scheduler';
   // failure badge on tab
   const tabFail=document.getElementById('tabFailures');
   tabFail.innerHTML='Failures'+(s.failures>0?` <span class="badge">${s.failures}</span>`:'');
@@ -759,9 +762,14 @@ function updateRunStatus(){
   const diff=Date.now()-s.lastRunTs*1000;
   const minsAgo=Math.floor(diff/60000);
   const lastStr=minsAgo<2?'just now':minsAgo<60?`${minsAgo}m ago`:`${Math.floor(minsAgo/60)}h ${minsAgo%60}m ago`;
-  const nextStr=s.nextRunTs?fmtCountdown(s.nextRunTs):'soon';
   dot.className='run-dot idle';
-  status.textContent=`Last run ${lastStr} · Next scheduled run in ${nextStr} · ${s.runsToday||0} scheduled run${(s.runsToday||0)!==1?'s':''} today`;
+  const runPart=`${s.runsToday||0} run${(s.runsToday||0)!==1?'s':''} today`;
+  if(cronRunning){
+    const nextStr=s.nextRunTs?fmtCountdown(s.nextRunTs):'soon';
+    status.textContent=`Last run ${lastStr} · Next run in ${nextStr} · ${runPart}`;
+  } else {
+    status.textContent=`Last run ${lastStr} · Scheduler OFF · ${runPart}`;
+  }
 }
 
 function switchTab(tab,el){
@@ -785,7 +793,13 @@ function renderToday(){
   const todayGroup=D.uploads.find(g=>g.date===today);
   const todayUploads=todayGroup?todayGroup.uploads:[];
 
-  // Group by videoFile — one row per video
+  // Today's downloads
+  const todayDownloads=D.downloads.filter(d=>{
+    if(!d.downloadedAt) return false;
+    try{return new Date(d.downloadedAt).toLocaleDateString('en-CA')===today;}catch{return false;}
+  });
+
+  // Group uploads by videoFile
   const byFile={};
   todayUploads.forEach(u=>{
     if(!byFile[u.videoFile]) byFile[u.videoFile]={videoFile:u.videoFile,title:u.title||'',uploads:[]};
@@ -805,14 +819,42 @@ function renderToday(){
   Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderToday()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
   document.getElementById('sidebar').innerHTML=s;
 
-  const filtered=activeFilter?videos.filter(v=>v.uploads.some(u=>u.platform===activeFilter)):videos;
+  const filteredVideos=activeFilter?videos.filter(v=>v.uploads.some(u=>u.platform===activeFilter)):videos;
+  const filteredDls=activeFilter?todayDownloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter)):todayDownloads;
 
-  if(!filtered.length){
-    document.getElementById('main').innerHTML='<div class="empty"><h2>No uploads today yet</h2><p>The pipeline will run automatically, or use Run Now.</p></div>';
+  if(!filteredVideos.length&&!filteredDls.length){
+    document.getElementById('main').innerHTML='<div class="empty"><h2>No activity today yet</h2><p>The pipeline will run automatically, or use Run Now.</p></div>';
     return;
   }
 
-  const rows=filtered.map(v=>{
+  // Downloads column (same card style as history)
+  const dlRows=filteredDls.map(d=>{
+    const srcBg=d.source==='bluesky'?'#0085ff20':'#4a80d420';
+    const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
+    const srcTag=d.sourceUrl
+      ?`<a href="${esc(d.sourceUrl)}" target="_blank" style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500;text-decoration:none">↓ ${esc(d.source)}</a>`
+      :`<span style="background:${srcBg};color:${srcText};font-size:10px;padding:2px 7px;border-radius:8px;font-weight:500">↓ ${esc(d.source)}</span>`;
+    const platBadges=(d.uploadedTo||[]).map(pu=>{
+      const p=pu.platform||pu; const c=pc(p);
+      return pu.url
+        ?`<a class="plat-upload-badge" href="${esc(pu.url)}" target="_blank" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</a>`
+        :`<span class="plat-upload-badge" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+    }).join('');
+    return`<div class="history-row">
+  <div class="history-meta">${srcTag}<span class="history-ts">${fmtTime(d.downloadedAt)}</span></div>
+  ${d.title?`<div class="history-title">${esc(d.title)}</div>`:'<div class="history-title" style="color:#484f58">No title</div>'}
+  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:4px">👤 ${esc(d.author)}</div>`:''}
+  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
+  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+    <span class="history-fname">${esc(d.videoFile)}</span>
+    ${d.uploaded?'<span style="font-size:10px;color:#3fb950">✓ uploaded</span>':'<span style="font-size:10px;color:#8b949e">pending</span>'}
+    ${platBadges}
+  </div>
+</div>`;
+  }).join('');
+
+  // Uploads column
+  const uploadRows=filteredVideos.map(v=>{
     const show=activeFilter?v.uploads.filter(u=>u.platform===activeFilter):v.uploads;
     const badges=show.map(u=>{
       const c=pc(u.platform);
@@ -828,7 +870,22 @@ function renderToday(){
 </div>`;
   }).join('');
 
-  document.getElementById('main').innerHTML=`<div><div class="day-hdr" style="margin-bottom:14px"><span class="day-date">Today — ${new Date().toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'})}</span><span class="day-cnt">${filtered.length} video${filtered.length!==1?'s':''}</span></div>${rows}</div>`;
+  document.getElementById('main').innerHTML=`<div>
+  <div class="day-hdr" style="margin-bottom:14px">
+    <span class="day-date">Today — ${new Date().toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'})}</span>
+    <span class="day-cnt">${filteredDls.length} downloaded · ${filteredVideos.length} uploaded</span>
+  </div>
+  <div class="history-cols">
+    <div>
+      <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${filteredDls.length})</div>
+      ${dlRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads today</div>'}
+    </div>
+    <div>
+      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${filteredVideos.length})</div>
+      ${uploadRows||'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads yet</div>'}
+    </div>
+  </div>
+</div>`;
 }
 
 // ── HISTORY ──────────────────────────────────────────────────────────────────
@@ -865,6 +922,9 @@ function renderHistory(){
     dateMap[date].downloads.push(d);
   });
 
+  // Always include today in the date list even if no data yet
+  const todayStr=new Date().toLocaleDateString('en-CA');
+  if(!dateMap[todayStr]) dateMap[todayStr]={uploadsByFile:{},downloads:[]};
   const allDates=Object.keys(dateMap).filter(d=>d!=='unknown').sort().reverse();
   if(dateMap['unknown']) allDates.push('unknown');
   if(!allDates.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No history yet</h2></div>';return;}
