@@ -5,6 +5,13 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-04 17:10
+
+### Config — Twitch client credentials set
+- Filled in `CLIENT_ID` and `CLIENT_SECRET` in `TwitchApiService.java`.
+
+---
+
 ## 2026-06-04 17:00
 
 ### Feature — Twitch clips as a new download source
