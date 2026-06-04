@@ -46,6 +46,17 @@ public class AppConfig {
     public static final String TIKTOK_CLIENT_SECRET = com.generator.config.Secrets.get("TIKTOK_CLIENT_SECRET");
     public static final String TIKTOK_REDIRECT_URI  = "https://medianeutek1.github.io/media-neutek-legal/callback";
 
+    // ── Social channel links (appended to Bluesky/Mastodon posts) ────────
+    public static final String YOUTUBE_CHANNEL_URL = "";   // e.g. https://youtube.com/@yourchannel
+    public static final String FACEBOOK_PAGE_URL   = "";   // e.g. https://facebook.com/yourpage
+    public static final String INSTAGRAM_PAGE_URL  = "";   // e.g. https://instagram.com/yourhandle
+
+    // ── OK.ru ─────────────────────────────────────────────────────────────
+    public static final String OKRU_APP_ID     = com.generator.config.Secrets.get("OKRU_APP_ID");   // numeric application ID
+    public static final String OKRU_APP_KEY    = com.generator.config.Secrets.get("OKRU_APP_KEY");   // public key (application_key)
+    public static final String OKRU_APP_SECRET = com.generator.config.Secrets.get("OKRU_APP_SECRET");   // secret key (application_secret_key)
+    public static final String OKRU_TOKEN      = MEDIA_DIR + "/okru_token.json";
+
     // ── Topic pool (for original Shorts generator) ────────────────────────
     public static final List<String> TOPIC_POOL = List.of(
         "a secret about [famous place] they don't want you to know",

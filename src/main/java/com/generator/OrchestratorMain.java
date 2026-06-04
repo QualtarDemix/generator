@@ -37,14 +37,12 @@ public class OrchestratorMain {
         "instagram-reel", new PlatformConfig(3,  2),  // reels only — no long-form via Graph API
         "facebook-reel",  new PlatformConfig(3,  2),  // short-form reels
         "facebook-video", new PlatformConfig(2,  1),  // regular video post
-        "dailymotion",    new PlatformConfig(12, 4),
-        "bluesky",        new PlatformConfig(8,  3),
-        "mastodon",       new PlatformConfig(6,  2)
+        "dailymotion",    new PlatformConfig(12, 4)
     );
 
     // Maximum video duration (seconds) accepted per platform.
     // Short-form platforms reject anything over their limit.
-    // Long-form platforms (youtube-video, facebook-video, dailymotion, mastodon) have no cap here;
+    // Long-form platforms (youtube-video, facebook-video, dailymotion) have no cap here;
     // Bluesky truncates at re-encode time (175s) so no pre-check needed.
     static final Map<String, Integer> PLATFORM_MAX_SECS = Map.of(
         "youtube-short",  60,
@@ -72,15 +70,14 @@ public class OrchestratorMain {
         ObjectMapper mapper = new ObjectMapper();
 
         YouTubeUploadService     youtube     = new YouTubeUploadService();
-        MastodonUploadService    mastodon    = new MastodonUploadService(client, mapper);
+        // MastodonUploadService    mastodon    = new MastodonUploadService(client, mapper);  // disabled — no monetization
         FacebookUploadService    facebook    = new FacebookUploadService(client, mapper);
         InstagramUploadService   instagram   = new InstagramUploadService(client, mapper);
         DailymotionUploadService dailymotion = new DailymotionUploadService(client, mapper);
         // TiktokUploadService      tiktok      = new TiktokUploadService(client, mapper);
         // RumbleUploadService      rumble      = new RumbleUploadService();
-        BlueskyUploadService     bluesky     = new BlueskyUploadService(client, mapper);
-        // LinkedInUploadService linkedin = new LinkedInUploadService();  // removed
-        // OkRuUploadService     okru     = new OkRuUploadService(client, mapper);  // removed
+        // BlueskyUploadService     bluesky     = new BlueskyUploadService(client, mapper);  // disabled — no monetization
+        // OkRuUploadService        okru        = new OkRuUploadService(client, mapper);  // disabled — Russian audience, no credentials
 
         TrendingHashtagService   trending  = new TrendingHashtagService(client, mapper);
         MetadataHumanizerService humanizer = new MetadataHumanizerService(client, mapper);
@@ -92,9 +89,10 @@ public class OrchestratorMain {
         uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
         uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
         uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
-        uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));
+        // uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));  // disabled — no monetization
         uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d, h));
-        uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d, h));
+        // uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d, h));   // disabled — no monetization
+        // uploaders.put("okru",        (p, t, d, h) -> okru.upload(p, t, d, h));  // disabled
 
         // Platforms explicitly requested by the dashboard manual run selector
         Set<String> forcePlatforms = new LinkedHashSet<>();
@@ -305,8 +303,9 @@ public class OrchestratorMain {
                 Thread.sleep((long) delaySec * 1000);
 
                 try {
-                    String url = uploaders.get(platform).upload(videoPath, meta.title(), meta.description(), meta.hashtags());
-                    tracker.markUploaded(downloadedFile, postId, platform, meta.title(), meta.description(), meta.hashtags(), url);
+                    String desc = withSocialLinks(platform, meta.description());
+                    String url = uploaders.get(platform).upload(videoPath, meta.title(), desc, meta.hashtags());
+                    tracker.markUploaded(downloadedFile, postId, platform, meta.title(), desc, meta.hashtags(), url);
                     runSuccesses.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title());
                     System.out.println("  [OK]   " + platform + " -> " + url);
                     uploadCount[0]++;
@@ -344,6 +343,19 @@ public class OrchestratorMain {
         printPlatformSummary(tracker, runSuccesses, runFailures, platformSkipReasons, FORCE_BUDGET);
         System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
         System.out.println("=".repeat(60));
+    }
+
+    /** Appends YouTube/Facebook/Instagram links to descriptions for Bluesky and Mastodon posts. */
+    private static String withSocialLinks(String platform, String description) {
+        if (!"bluesky".equals(platform) && !"mastodon".equals(platform)) return description;
+        StringBuilder sb = new StringBuilder(description != null ? description : "");
+        if (!AppConfig.YOUTUBE_CHANNEL_URL.isEmpty())
+            sb.append("\n\n▶ YouTube: ").append(AppConfig.YOUTUBE_CHANNEL_URL);
+        if (!AppConfig.FACEBOOK_PAGE_URL.isEmpty())
+            sb.append("\n📘 Facebook: ").append(AppConfig.FACEBOOK_PAGE_URL);
+        if (!AppConfig.INSTAGRAM_PAGE_URL.isEmpty())
+            sb.append("\n📸 Instagram: ").append(AppConfig.INSTAGRAM_PAGE_URL);
+        return sb.toString();
     }
 
     /** Probe actual video duration with ffprobe; returns 0 on failure. */

@@ -26,7 +26,7 @@ public class DashboardMain {
         "youtube-short", 3, "youtube-video", 2,
         "instagram-reel", 3,
         "facebook-reel", 3, "facebook-video", 2,
-        "dailymotion", 12, "bluesky", 8, "mastodon", 6
+        "dailymotion", 12
     );
 
     public static void main(String[] args) throws Exception {
@@ -725,7 +725,7 @@ span.dim{color:#484f58}
 </div>
 
 <script>
-const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'},bluesky:{bg:'#0085ff20',text:'#79c0ff',dot:'#0085ff',domain:'bsky.app'},mastodon:{bg:'#6364ff20',text:'#b3b5ff',dot:'#6364ff',domain:'mastodon.social'}};
+const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'}};
 function pc(p){return PC[p.toLowerCase()]||{bg:'#8b949e20',text:'#c9d1d9',dot:'#8b949e',domain:''};}
 function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';return`<img src="https://www.google.com/s2/favicons?domain=${c.domain}&sz=16" width="13" height="13" style="border-radius:2px;vertical-align:middle;margin-right:4px;position:relative;top:-1px" onerror="this.style.display='none'">`;}
 let D={uploads:[],history:[],downloads:[],failures:[],activity:[],stats:{}};
@@ -870,7 +870,7 @@ function updateProgress(){
   const sequence=D.stats.todaySequence||{};
 
   const shortPlats=['youtube-short','instagram-reel','facebook-reel'];
-  const vidPlats=['youtube-video','facebook-video','dailymotion','bluesky','mastodon'];
+  const vidPlats=['youtube-video','facebook-video','dailymotion'];
 
   function platCard(p){
     const lim=limits[p]||1;

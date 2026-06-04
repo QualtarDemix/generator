@@ -5,6 +5,59 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-04
+
+### Config — Disabled Bluesky
+- Commented out `BlueskyUploadService` instantiation and removed from `PLATFORM_LIMITS`.
+- Removed from `DashboardMain` DAILY_LIMITS, PC map, vidPlats.
+- Also fixed duplicate `bluesky` entry in `PLATFORM_LIMITS` left from previous edit.
+- Active upload platforms: YouTube, Facebook, Instagram, Dailymotion.
+
+---
+
+### Config — Disabled OK.ru
+- Commented out `OkRuUploadService` instantiation and uploader entry — Russian audience, no credentials, near-zero earnings potential.
+- Removed from `PLATFORM_LIMITS`, `DashboardMain` DAILY_LIMITS and PC map.
+- Code remains for future re-enable if credentials ever become available.
+
+---
+
+### Config — Removed Mastodon, disabled Bluesky
+- Mastodon fully removed: commented out service instantiation, removed from `PLATFORM_LIMITS`, removed from `DashboardMain` DAILY_LIMITS, PC map, and vidPlats.
+- Bluesky remains in PLATFORM_LIMITS but uploader is commented out (kept for potential future use).
+- Active upload platforms: YouTube, Facebook, Instagram, Dailymotion, OK.ru.
+
+---
+
+### Config — Disabled Bluesky and Mastodon uploaders
+- Commented out bluesky and mastodon from the uploaders map in `OrchestratorMain` — no monetization, not worth the slots.
+- Both services remain in codebase, easy to re-enable.
+- Active upload platforms: YouTube, Facebook, Instagram, Dailymotion, OK.ru.
+
+---
+
+## 2026-06-04
+
+### Feature — Social channel links in Bluesky/Mastodon posts
+- Bluesky and Mastodon post descriptions now automatically append YouTube, Facebook, and Instagram channel links as a traffic funnel.
+- Added `YOUTUBE_CHANNEL_URL`, `FACEBOOK_PAGE_URL`, `INSTAGRAM_PAGE_URL` constants to `AppConfig.java` — fill these in with your actual channel URLs.
+- `OrchestratorMain`: `withSocialLinks()` helper appends links only for bluesky/mastodon platforms, no other platforms affected.
+
+---
+
+## 2026-06-04
+
+### Feature — OK.ru upload platform
+- New `OkRuUploadService`: OAuth 2.0 authorization_code flow (localhost:8890 callback), MD5-based REST API signature (`session_secret = MD5(access_token + app_secret)`, `sig = MD5(sorted_params + session_secret)`), `video.getUploadUrl` → multipart upload → `video.edit`.
+- Token persisted to `./media/okru_token.json` (same pattern as Dailymotion).
+- `OrchestratorMain`: "okru" added to PLATFORM_LIMITS (10/day, 3/run) and uploaders map.
+- `DashboardMain`: "okru" added to `DAILY_LIMITS` (10) and platform color map (`#f97e10` orange, domain `ok.ru`).
+- `AppConfig`: OKRU constants added (`OKRU_APP_ID`, `OKRU_APP_KEY`, `OKRU_APP_SECRET`, `OKRU_TOKEN`).
+
+**Credentials needed**: register app at https://ok.ru/devaccess, fill `OKRU_APP_ID`, `OKRU_APP_KEY`, `OKRU_APP_SECRET` in `AppConfig.java`. Scope required: `VIDEO_CONTENT`.
+
+---
+
 ## 2026-06-04 17:10
 
 ### Config — Twitch client credentials set
