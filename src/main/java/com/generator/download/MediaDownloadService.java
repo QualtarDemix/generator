@@ -60,28 +60,42 @@ public class MediaDownloadService {
 
             // Download to a .tmp file first; rename on success so a killed/timed-out
             // download never leaves a partial file that looks like a complete one.
-            Path tmp = dir.resolve(filename + ".tmp");
+            // Reddit: yt-dlp merges DASH streams and requires the output path to end in .mp4
+            // otherwise it appends .mp4 itself, breaking the rename. Use .dl.mp4 for Reddit.
+            Path tmp = "reddit".equals(v.getSource())
+                    ? dir.resolve(filename + ".dl.mp4")
+                    : dir.resolve(filename + ".tmp");
             tmp.toFile().deleteOnExit(); // clean up if JVM exits abnormally
-            // dailymotion and reddit both need yt-dlp (separate audio/video streams)
-            boolean ok = ("dailymotion".equals(v.getSource()) || "reddit".equals(v.getSource()))
-                    ? downloadWithYtDlp(v.getVideoUrl(), tmp)
-                    : downloadWithFfmpeg(v.getPlaylistUrl(), tmp);
-
-            if (ok) {
-                try {
-                    java.nio.file.Files.move(tmp, dest,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException moveEx) {
-                    java.nio.file.Files.move(tmp, dest,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try {
+                boolean ok;
+                if ("bluesky".equals(v.getSource())) {
+                    String bskyUrl = "https://bsky.app/profile/" + v.getAuthorHandle() + "/post/" + v.getPostId();
+                    ok = downloadWithYtDlp(bskyUrl, tmp, null);
+                } else if ("reddit".equals(v.getSource())) {
+                    ok = downloadReddit(v.getVideoUrl(), tmp);
+                } else {
+                    ok = downloadWithFfmpeg(v.getPlaylistUrl(), tmp);
                 }
-                v.setDownloadedFile(filename);
-                v.setDownloadedAt(Instant.now().toString());
-                System.out.println("OK");
-            } else {
-                tmp.toFile().delete(); // remove partial .tmp on failure
-                System.out.println("FAILED");
+
+                if (ok) {
+                    try {
+                        java.nio.file.Files.move(tmp, dest,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (IOException moveEx) {
+                        java.nio.file.Files.move(tmp, dest,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    v.setDownloadedFile(filename);
+                    v.setDownloadedAt(Instant.now().toString());
+                    System.out.println("OK");
+                } else {
+                    tmp.toFile().delete();
+                    System.out.println("FAILED");
+                }
+            } catch (Exception ex) {
+                tmp.toFile().delete();
+                System.out.println("ERROR: " + ex.getMessage());
             }
         }
 
@@ -202,18 +216,78 @@ public class MediaDownloadService {
         }
     }
 
-    private boolean downloadWithYtDlp(String videoUrl, Path dest) {
+    /** Returns path to reddit cookies file if it exists, else null. */
+    private static String redditCookiesFile() {
+        java.io.File f = new java.io.File("./media/reddit_cookies.txt");
+        return f.exists() ? f.getAbsolutePath() : null;
+    }
+
+    /**
+     * Download a Reddit v.redd.it video. Reddit HLS+DASH streams require auth and
+     * a separate audio track, so we cannot use the generic mp4 format selector.
+     * Priority: manual cookies file → Chrome browser cookies.
+     */
+    private boolean downloadReddit(String videoUrl, Path dest) {
         Process process = null;
         try {
-            ProcessBuilder pb = new ProcessBuilder(
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    resolveBin("yt-dlp"),
+                    "--socket-timeout", "30",
+                    "--retries", "3",
+                    "--fragment-retries", "3",
+                    "--merge-output-format", "mp4"
+            ));
+            String cookiesFile = redditCookiesFile();
+            if (cookiesFile != null) {
+                cmd.add("--cookies");
+                cmd.add(cookiesFile);
+            } else {
+                cmd.add("--cookies-from-browser");
+                cmd.add("chrome");
+            }
+            cmd.add("--output");
+            cmd.add(dest.toAbsolutePath().toString());
+            cmd.add(videoUrl);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            process = pb.start();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                r.lines().forEach(l -> {});
+            }
+            if (!process.waitFor(DOWNLOAD_TIMEOUT_SECS, java.util.concurrent.TimeUnit.SECONDS)) {
+                System.err.println("TIMEOUT after " + DOWNLOAD_TIMEOUT_SECS + "s");
+                process.destroyForcibly();
+                return false;
+            }
+            return process.exitValue() == 0;
+        } catch (IOException e) {
+            System.err.println("\nError: " + e.getMessage());
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (process != null) process.destroyForcibly();
+            return false;
+        }
+    }
+
+    private boolean downloadWithYtDlp(String videoUrl, Path dest, String cookiesFile) {
+        Process process = null;
+        try {
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
                     resolveBin("yt-dlp"),
                     "--format", "best[ext=mp4]/best",
                     "--socket-timeout", "30",
                     "--retries", "3",
-                    "--fragment-retries", "3",
-                    "--output", dest.toAbsolutePath().toString(),
-                    videoUrl
-            );
+                    "--fragment-retries", "3"
+            ));
+            if (cookiesFile != null) {
+                cmd.add("--cookies");
+                cmd.add(cookiesFile);
+            }
+            cmd.add("--output");
+            cmd.add(dest.toAbsolutePath().toString());
+            cmd.add(videoUrl);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             process = pb.start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {

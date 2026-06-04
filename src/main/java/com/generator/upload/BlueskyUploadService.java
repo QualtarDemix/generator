@@ -53,32 +53,33 @@ public class BlueskyUploadService {
     }
 
     private int[] getVideoDimensions(File videoFile) {
+        Process p = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(resolveBin("ffprobe"), "-v", "error",
                 "-select_streams", "v:0",
                 "-show_entries", "stream=width,height",
                 "-of", "csv=p=0", videoFile.getAbsolutePath());
             pb.redirectErrorStream(true);
-            Process p = pb.start();
+            p = pb.start();
+            if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); return new int[]{1080, 1920}; }
             String out = new String(p.getInputStream().readAllBytes()).trim();
-            p.waitFor();
             String[] parts = out.split(",");
             if (parts.length == 2) return new int[]{Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim())};
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) { if (p != null) p.destroyForcibly(); }
         return new int[]{1080, 1920}; // default portrait fallback
     }
 
     private File reencodeVideo(Path videoPath) throws Exception {
         File out = File.createTempFile("bluesky-", ".mp4");
         out.deleteOnExit();
-        // 4 Mbit/s + max 175s duration → at most ~87 MB (Bluesky hard limit 90 MB)
+        // 2 Mbit/s + max 175s → at most ~43 MB; main profile for Bluesky processor compatibility
         ProcessBuilder pb = new ProcessBuilder(
             resolveBin("ffmpeg"), "-i", videoPath.toAbsolutePath().toString(),
             "-t", "175",
-            "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
             "-pix_fmt", "yuv420p",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-b:v", "4M", "-maxrate", "4M", "-bufsize", "8M",
+            "-vf", "scale='min(1920,iw)':trunc(ow/2*2*dar/2)*2",
+            "-b:v", "2M", "-maxrate", "2.5M", "-bufsize", "4M",
             "-c:a", "aac", "-b:a", "128k", "-ac", "2",
             "-movflags", "+faststart",
             out.getAbsolutePath(), "-y"

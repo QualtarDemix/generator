@@ -26,7 +26,7 @@ public class DashboardMain {
         "youtube-short", 3, "youtube-video", 2,
         "instagram-reel", 3,
         "facebook-reel", 3, "facebook-video", 2,
-        "dailymotion", 12, "bluesky", 25, "mastodon", 15
+        "dailymotion", 12, "bluesky", 8, "mastodon", 6
     );
 
     public static void main(String[] args) throws Exception {
@@ -51,6 +51,7 @@ public class DashboardMain {
             }
             serve(ex, "application/json", runNow(plats, forceBudget).getBytes(StandardCharsets.UTF_8));
         });
+        server.createContext("/api/run/stop", ex -> serve(ex, "application/json", stopRun().getBytes(StandardCharsets.UTF_8)));
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
         if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI.create("http://localhost:" + PORT));
@@ -181,11 +182,31 @@ public class DashboardMain {
                 try { runState = "running-" + Files.readString(lockPath).trim(); } catch (Exception ignored) { runState = "running"; }
             }
 
-            result.put("lastRunTs",   lastRunTs);
-            result.put("runsToday",   runsToday);
-            result.put("nextGapMin",  nextGapMin);
-            result.put("nextRunTs",   lastRunTs > 0 ? lastRunTs + (long) nextGapMin * 60 : 0);
-            result.put("runState",    runState);
+            // Count today's runs by type from run history
+            int runsManual = 0, runsScheduled = 0, runsForce = 0;
+            Path histPath = Path.of("./media/.run_history.json");
+            if (Files.exists(histPath)) {
+                JsonNode hist = m.readTree(histPath.toFile());
+                for (JsonNode run : hist.path("runs")) {
+                    if (today.equals(run.path("date").asText(""))) {
+                        switch (run.path("runType").asText("")) {
+                            case "manual":    runsManual++;    break;
+                            case "scheduled":
+                            case "catchup":   runsScheduled++; break;
+                            case "force":     runsForce++;     break;
+                        }
+                    }
+                }
+            }
+
+            result.put("lastRunTs",    lastRunTs);
+            result.put("runsToday",    runsToday);
+            result.put("runsManual",   runsManual);
+            result.put("runsScheduled", runsScheduled);
+            result.put("runsForce",    runsForce);
+            result.put("nextGapMin",   nextGapMin);
+            result.put("nextRunTs",    lastRunTs > 0 ? lastRunTs + (long) nextGapMin * 60 : 0);
+            result.put("runState",     runState);
 
             return m.writeValueAsString(result);
         } catch (Exception e) { return "{}"; }
@@ -308,7 +329,7 @@ public class DashboardMain {
                     uploadedPlatforms.put(e.getKey(), entries);
                 });
             }
-            for (String source : List.of("bluesky", "dailymotion")) {
+            for (String source : List.of("bluesky", "dailymotion", "reddit")) {
                 Path meta = Path.of("./media/viral-reels/" + source + "/metadata.json");
                 if (!Files.exists(meta)) continue;
                 for (JsonNode v : m.readTree(meta.toFile())) {
@@ -486,6 +507,19 @@ public class DashboardMain {
         } catch (Exception e) { return "{\"success\":false,\"error\":\"" + e.getMessage() + "\"}"; }
     }
 
+    private static String stopRun() {
+        try {
+            // Kill the pipeline Java processes (specific main classes — avoids killing the dashboard)
+            new ProcessBuilder("pkill", "-TERM", "-f", "OrchestratorMain").start().waitFor();
+            new ProcessBuilder("pkill", "-TERM", "-f", "DownloadMain").start().waitFor();
+            // Kill the shell wrapper so it doesn't re-spawn
+            new ProcessBuilder("pkill", "-TERM", "-f", "smart_run.sh").start().waitFor();
+            // Remove lock file immediately so the UI reflects stopped state
+            Files.deleteIfExists(Path.of("./media/.run_lock"));
+            return "{\"success\":true}";
+        } catch (Exception e) { return "{\"success\":false,\"error\":\"" + e.getMessage() + "\"}"; }
+    }
+
     // ── HTML ──────────────────────────────────────────────────────────────────
     private static String dashboardHtml() {
         return """
@@ -506,7 +540,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .btn{background:#238636;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:500}
 .btn:hover{background:#2ea043}
 .btn-sm{background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px}
-.btn-sm:hover{background:#30363d}
+.btn-sm:hover{background:#30363d}.btn:disabled,.btn-sm:disabled{opacity:0.45;cursor:not-allowed;pointer-events:none}
 
 /* Stats bar */
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:1px;background:#30363d;border-bottom:1px solid #30363d}
@@ -522,6 +556,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .progress-section .title{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
 .platforms-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
 .plat-progress{background:#0d1117;border:1px solid #21262d;border-radius:8px;padding:10px 12px}
+.plat-over-budget{border-color:#e3b341 !important}
+.plat-exact-budget{border-color:#388bfd !important}
 .plat-hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
 .plat-name{font-size:12px;font-weight:600;text-transform:capitalize}
 .plat-count{font-size:11px;color:#8b949e}
@@ -667,6 +703,7 @@ span.dim{color:#484f58}
     <button class="btn-sm" id="cronToggle" onclick="toggleCron()">...</button>
     <button class="btn" style="background:#238636;padding:6px 14px;font-size:12px" onclick="triggerRunNow(false)" id="runNowBtn">▶ Run Now</button>
     <button class="btn" style="background:#9a3d0c;padding:6px 14px;font-size:12px;border:1px solid #e3b34155" onclick="triggerRunNow(true)" id="forceRunBtn" title="Ignore daily budget limits">⚡ Force Run</button>
+    <button class="btn" style="background:#da3633;padding:6px 14px;font-size:12px" onclick="stopRun()" id="stopRunBtn" title="Kill the current run" disabled>■ Stop</button>
   </div>
 </div>
 <div class="plat-select-bar" id="platSelectBar"></div>
@@ -714,6 +751,7 @@ async function updateCronStatus(){
     badge.textContent='○ Scheduler OFF';badge.style.background='#8b949e22';badge.style.color='#8b949e';
     toggle.textContent='Start Scheduler';toggle.style.cssText='background:#238636;color:#fff;border:none;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px';toggle.onclick=startCron;
   }
+  setManualRunsDisabled(r.running);
 }
 
 async function toggleCron(){}
@@ -756,10 +794,24 @@ function togglePlatSel(p){
   if(hint) hint.textContent=selectedPlatforms.size>0?`${selectedPlatforms.size} platform${selectedPlatforms.size>1?'s':''} selected — Run Now will prioritise ${[...selectedPlatforms].join(', ')}`:'select platforms to prioritise in Run Now';
 }
 
+function setManualRunsDisabled(disabled){
+  // Only disable Run Now when scheduler is ON — Force Run is always available
+  const el=document.getElementById('runNowBtn');if(el)el.disabled=disabled;
+  document.querySelectorAll('.psel-btn').forEach(b=>b.disabled=disabled);
+}
 function setRunControlsDisabled(disabled){
   const ids=['runNowBtn','forceRunBtn','cronToggle'];
   ids.forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=disabled;});
   document.querySelectorAll('.psel-btn').forEach(b=>b.disabled=disabled);
+  // When re-enabling after a run: keep Run Now/Force Run disabled if scheduler is still on
+  if(!disabled) setManualRunsDisabled(cronRunning);
+}
+
+async function stopRun(){
+  const btn=document.getElementById('stopRunBtn');
+  if(btn){btn.textContent='Stopping...';btn.disabled=true;}
+  await fetch('/api/run/stop',{method:'POST'});
+  setTimeout(refreshAll,1500);
 }
 
 async function triggerRunNow(force=false){
@@ -826,7 +878,8 @@ function updateProgress(){
     const exact=ok===lim;
     const c=pc(p);
     const successColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
-    const cardStyle=bad>0?'border-color:#f8514933':over?'border-color:#e3b34133':exact?'border-color:#388bfd44':'';
+    const cardStyle=bad>0?'border-color:#f8514933':'';
+    const cardClass='plat-progress'+(over?' plat-over-budget':exact?' plat-exact-budget':'');
     const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
     const labelColor=over?'#e3b341':exact?'#388bfd':bad>0?'#f85149':'#8b949e';
     // Build per-slot bar: sequence slots + empty slots up to lim (+ overflow slots)
@@ -837,7 +890,7 @@ function updateProgress(){
       const bg=!s?'#21262d':s==='fail'?'#f85149':i>=lim?'#b08800':successColor;
       return`<div style="flex:1;height:100%;background:${bg};border-radius:2px;transition:background .3s"></div>`;
     }).join('<div style="width:2px;flex-shrink:0"></div>');
-    return`<div class="plat-progress" style="${cardStyle}">
+    return`<div class="${cardClass}" style="${cardStyle}">
   <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
   <div class="bar-bg" style="padding:1px;gap:0">${slotHtml}</div>
 </div>`;
@@ -862,20 +915,23 @@ function updateRunStatus(){
   const dot=document.getElementById('runDot');
   const status=document.getElementById('runStatus');
 
-  // Active run — disable all controls while running
+  const stopBtn=document.getElementById('stopRunBtn');
+  // Active run — disable all controls while running, enable Stop button
   if(s.runState&&s.runState.startsWith('running')){
     dot.className='run-dot';
     const type=s.runState==='running-manual'?'Manual':s.runState==='running-force'?'Force':'Scheduled';
     const color=s.runState==='running-force'?'#e3b341':'#3fb950';
     status.innerHTML=`<strong style="color:${color}">▶ ${type} run in progress…</strong>`;
     setRunControlsDisabled(true);
+    if(stopBtn){stopBtn.textContent='■ Stop';stopBtn.disabled=false;}
     return;
   }
-  // Run finished — restore buttons to original labels and re-enable
+  // Run finished — disable Stop, restore button labels
+  if(stopBtn) stopBtn.disabled=true;
   const runNow=document.getElementById('runNowBtn');
   const forceRun=document.getElementById('forceRunBtn');
-  if(runNow&&runNow.disabled){runNow.textContent='▶ Run Now';runNow.disabled=false;}
-  if(forceRun&&forceRun.disabled){forceRun.textContent='⚡ Force Run';forceRun.disabled=false;}
+  if(runNow)  runNow.textContent='▶ Run Now';
+  if(forceRun)forceRun.textContent='⚡ Force Run';
   setRunControlsDisabled(false);
 
   // All budgets full?
@@ -898,7 +954,11 @@ function updateRunStatus(){
   const minsAgo=Math.floor(diff/60000);
   const lastStr=minsAgo<2?'just now':minsAgo<60?`${minsAgo}m ago`:`${Math.floor(minsAgo/60)}h ${minsAgo%60}m ago`;
   dot.className='run-dot idle';
-  const runPart=`${s.runsToday||0} run${(s.runsToday||0)!==1?'s':''} today`;
+  const runParts=[];
+  if((s.runsScheduled||0)>0) runParts.push(`${s.runsScheduled} scheduled`);
+  if((s.runsManual||0)>0)    runParts.push(`${s.runsManual} manual`);
+  if((s.runsForce||0)>0)     runParts.push(`${s.runsForce} force`);
+  const runPart=runParts.length>0?runParts.join(' · ')+' today':`${s.runsToday||0} run${(s.runsToday||0)!==1?'s':''} today`;
   if(cronRunning){
     const nextStr=s.nextRunTs?fmtCountdown(s.nextRunTs):'soon';
     status.textContent=`Last run ${lastStr} · Next run in ${nextStr} · ${runPart}`;
@@ -1094,8 +1154,8 @@ function renderHistory(){
       ?day.downloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter))
       :day.downloads;
     const dlCards=filteredDls.map(d=>{
-      const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
+      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':'#4a80d4';
+      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':'#7eb2ff';
       const srcBadge=d.sourceUrl
         ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
         :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
@@ -1254,11 +1314,11 @@ function renderUploads(){
 let activeDownloadDateFilter=null;
 function renderDownloads(){
   // Source sidebar
-  const sources=['all','bluesky','dailymotion'];
+  const sources=['all','bluesky','dailymotion','reddit'];
   let s='<div class="stitle">Source</div>';
   sources.forEach(src=>{
     const cnt=src==='all'?D.downloads.length:D.downloads.filter(d=>d.source===src).length;
-    const dot=src==='bluesky'?'#0085ff':src==='dailymotion'?'#4a80d4':'#8b949e';
+    const dot=src==='bluesky'?'#0085ff':src==='reddit'?'#ff4500':src==='dailymotion'?'#4a80d4':'#8b949e';
     s+=`<div class="fbtn${activeFilter===(src==='all'?null:src)?' active':''}" onclick="activeFilter=${src==='all'?'null':`'${src}'`};renderDownloads()"><span class="fdot" style="background:${dot}"></span>${src.charAt(0).toUpperCase()+src.slice(1)}<span class="fcnt">${cnt}</span></div>`;
   });
   document.getElementById('sidebar').innerHTML=s;
@@ -1294,8 +1354,8 @@ function renderDownloads(){
 
     const cards=list.map(d=>{
       const ok=d.videoFile&&d.videoFile!=='null';
-      const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
+      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':'#4a80d4';
+      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':'#7eb2ff';
       const srcBadge=d.sourceUrl
         ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
         :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
