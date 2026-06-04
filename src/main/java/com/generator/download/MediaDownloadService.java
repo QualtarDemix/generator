@@ -73,6 +73,8 @@ public class MediaDownloadService {
                     ok = downloadWithYtDlp(bskyUrl, tmp, null);
                 } else if ("reddit".equals(v.getSource())) {
                     ok = downloadReddit(v.getVideoUrl(), tmp);
+                } else if ("twitch".equals(v.getSource())) {
+                    ok = downloadWithYtDlp(v.getVideoUrl(), tmp, null);
                 } else {
                     ok = downloadWithFfmpeg(v.getPlaylistUrl(), tmp);
                 }

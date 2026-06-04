@@ -6,6 +6,7 @@ import com.generator.download.BlueskyApiService;
 import com.generator.download.DailymotionApiService;
 import com.generator.download.MediaDownloadService;
 import com.generator.download.RedditApiService;
+import com.generator.download.TwitchApiService;
 import com.generator.model.ShortScript;
 import com.generator.model.VideoPost;
 import com.generator.service.*;
@@ -140,7 +141,7 @@ public class Main {
         java.util.Map<String, Integer> dailyLimits = java.util.Map.of(
             "youtube-short", 3, "youtube-video", 2,
             "instagram-reel", 3, "facebook-reel", 3, "facebook-video", 2,
-            "dailymotion", 12, "bluesky", 25, "mastodon", 15
+            "dailymotion", 12, "bluesky", 8, "mastodon", 6
         );
 
         com.fasterxml.jackson.databind.JsonNode uploadLog = readUploadLog(mapper);
@@ -152,7 +153,7 @@ public class Main {
         // download run (e.g. the same clip re-posted under a slightly different title).
         java.util.Set<String> seenTitles = loadExistingNormalizedTitles();
 
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
             int maxNeeded = 0;
             String bottleneck = "";
 
@@ -182,6 +183,9 @@ public class Main {
                         .getViralVideos(knownIds.size() + maxNeeded * 3 + 20);
             } else if ("reddit".equals(source)) {
                 candidates = new RedditApiService(client, mapper)
+                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
+            } else if ("twitch".equals(source)) {
+                candidates = new TwitchApiService(client, mapper)
                         .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
             } else {
                 candidates = new DailymotionApiService(client, mapper)
@@ -268,7 +272,7 @@ public class Main {
     /** Normalized titles of all videos currently in the pool (both sources). */
     private static java.util.Set<String> loadExistingNormalizedTitles() {
         java.util.Set<String> titles = new java.util.HashSet<>();
-        for (String src : java.util.List.of("bluesky", "dailymotion")) {
+        for (String src : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
             java.nio.file.Path p = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
             if (!java.nio.file.Files.exists(p)) continue;
             try {
@@ -317,7 +321,7 @@ public class Main {
     private static void cleanOldVideos() {
         java.time.Instant cutoff = java.time.Instant.now().minus(2, java.time.temporal.ChronoUnit.DAYS);
         int deleted = 0;
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
             java.nio.file.Path dir = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, source);
             if (!java.nio.file.Files.exists(dir)) continue;
             try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {

@@ -5,6 +5,21 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-04 17:00
+
+### Feature — Twitch clips as a new download source
+- New `TwitchApiService`: client-credentials OAuth (no user login), fetches top 8 games, pulls top 20 clips per game from the last 7 days.
+- Downloads via yt-dlp (same path as Bluesky). Clip URL from the API works directly.
+- `Main.downloadViral()`: added "twitch" to download loop, cleanup (2-day), and title dedup.
+- `Main.downloadViral()`: fixed another stale `dailyLimits` copy (still had bluesky=25, mastodon=15).
+- `OrchestratorMain`: "twitch" added to pool builder and pre-flight check.
+- `MediaDownloadService`: twitch download case → `downloadWithYtDlp`.
+- Dashboard: "twitch" added to Downloads filter with Twitch purple (`#9146ff`) badge color in Today, History, and Downloads cards. Source URL links to `clips.twitch.tv`.
+
+**Credentials needed**: set `CLIENT_ID` and `CLIENT_SECRET` in `TwitchApiService.java` — register a free app at dev.twitch.tv.
+
+---
+
 ## 2026-06-04 16:40
 
 ### Fix — Bluesky uploads failing with "Failed to process video"

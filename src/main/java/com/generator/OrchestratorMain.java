@@ -128,7 +128,7 @@ public class OrchestratorMain {
             int tooLarge = 0, tooLong = 0, alreadyUploaded = 0, prevFailed = 0, overBudget = 0;
             int remaining = FORCE_BUDGET ? Integer.MAX_VALUE
                     : Math.max(0, (PLATFORM_LIMITS.containsKey(platform) ? PLATFORM_LIMITS.get(platform).dailyMax() : 0) - tracker.countToday(platform));
-            for (String src : List.of("bluesky", "dailymotion", "reddit")) {
+            for (String src : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
                 if (platform.equals(src)) continue; // source exclusion
                 Path meta = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
                 if (!Files.exists(meta)) continue;
@@ -197,7 +197,7 @@ public class OrchestratorMain {
 
         // ── Build combined video pool from all sources, sorted least-uploaded first ──
         List<Map.Entry<String, JsonNode>> pool = new ArrayList<>();
-        for (String source : List.of("bluesky", "dailymotion", "reddit")) {
+        for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) { System.out.println("[" + source + "] metadata.json not found — skipping."); continue; }
             JsonNode videos = mapper.readTree(metaFile.toFile());

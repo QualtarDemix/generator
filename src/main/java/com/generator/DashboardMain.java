@@ -329,7 +329,7 @@ public class DashboardMain {
                     uploadedPlatforms.put(e.getKey(), entries);
                 });
             }
-            for (String source : List.of("bluesky", "dailymotion", "reddit")) {
+            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
                 Path meta = Path.of("./media/viral-reels/" + source + "/metadata.json");
                 if (!Files.exists(meta)) continue;
                 for (JsonNode v : m.readTree(meta.toFile())) {
@@ -340,6 +340,8 @@ public class DashboardMain {
                     // Source URL: original post on its platform
                     String sourceUrl = source.equals("bluesky")
                         ? "https://bsky.app/profile/" + handle + "/post/" + postId
+                        : source.equals("twitch")
+                        ? "https://clips.twitch.tv/" + postId
                         : v.path("videoUrl").asText("");
                     entry.put("source",       source);
                     entry.put("sourceUrl",    sourceUrl);
@@ -1154,8 +1156,8 @@ function renderHistory(){
       ?day.downloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter))
       :day.downloads;
     const dlCards=filteredDls.map(d=>{
-      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':'#7eb2ff';
+      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':d.source==='twitch'?'#9146ff':'#4a80d4';
+      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':d.source==='twitch'?'#bf94ff':'#7eb2ff';
       const srcBadge=d.sourceUrl
         ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
         :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
@@ -1314,11 +1316,11 @@ function renderUploads(){
 let activeDownloadDateFilter=null;
 function renderDownloads(){
   // Source sidebar
-  const sources=['all','bluesky','dailymotion','reddit'];
+  const sources=['all','bluesky','dailymotion','reddit','twitch'];
   let s='<div class="stitle">Source</div>';
   sources.forEach(src=>{
     const cnt=src==='all'?D.downloads.length:D.downloads.filter(d=>d.source===src).length;
-    const dot=src==='bluesky'?'#0085ff':src==='reddit'?'#ff4500':src==='dailymotion'?'#4a80d4':'#8b949e';
+    const dot=src==='bluesky'?'#0085ff':src==='reddit'?'#ff4500':src==='twitch'?'#9146ff':src==='dailymotion'?'#4a80d4':'#8b949e';
     s+=`<div class="fbtn${activeFilter===(src==='all'?null:src)?' active':''}" onclick="activeFilter=${src==='all'?'null':`'${src}'`};renderDownloads()"><span class="fdot" style="background:${dot}"></span>${src.charAt(0).toUpperCase()+src.slice(1)}<span class="fcnt">${cnt}</span></div>`;
   });
   document.getElementById('sidebar').innerHTML=s;
@@ -1354,8 +1356,8 @@ function renderDownloads(){
 
     const cards=list.map(d=>{
       const ok=d.videoFile&&d.videoFile!=='null';
-      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':'#7eb2ff';
+      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':d.source==='twitch'?'#9146ff':'#4a80d4';
+      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':d.source==='twitch'?'#bf94ff':'#7eb2ff';
       const srcBadge=d.sourceUrl
         ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
         :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
