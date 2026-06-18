@@ -2,7 +2,6 @@ package com.generator.upload;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.generator.config.AppConfig;
 import okhttp3.*;
 
 import java.awt.Desktop;
@@ -19,17 +18,23 @@ public class DailymotionUploadService {
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
+    private final String apiKey;
+    private final String apiSecret;
+    private final String tokenFilePath;
 
-    public DailymotionUploadService(OkHttpClient client, ObjectMapper mapper) {
-        this.client = client;
-        this.mapper = mapper;
+    public DailymotionUploadService(OkHttpClient client, ObjectMapper mapper, String apiKey, String apiSecret, String tokenFilePath) {
+        this.client        = client;
+        this.mapper        = mapper;
+        this.apiKey        = apiKey;
+        this.apiSecret     = apiSecret;
+        this.tokenFilePath = tokenFilePath;
     }
 
     private String refreshToken(File tokenFile, String refreshToken) throws Exception {
         RequestBody body = new FormBody.Builder()
                 .add("grant_type", "refresh_token")
-                .add("client_id", AppConfig.DAILYMOTION_API_KEY)
-                .add("client_secret", AppConfig.DAILYMOTION_API_SECRET)
+                .add("client_id", apiKey)
+                .add("client_secret", apiSecret)
                 .add("refresh_token", refreshToken)
                 .build();
         Request request = new Request.Builder().url(AUTH_URL).post(body).build();
@@ -45,7 +50,7 @@ public class DailymotionUploadService {
     }
 
     private String getAccessToken() throws Exception {
-        File tokenFile = new File(AppConfig.DAILYMOTION_TOKEN);
+        File tokenFile = new File(tokenFilePath);
         if (tokenFile.exists()) {
             JsonNode saved = mapper.readTree(tokenFile);
             String rt = saved.path("refresh_token").asText(null);
@@ -62,7 +67,7 @@ public class DailymotionUploadService {
 
         String authUrl = OAUTH_CONSENT
                 + "?response_type=code"
-                + "&client_id=" + AppConfig.DAILYMOTION_API_KEY
+                + "&client_id=" + apiKey
                 + "&redirect_uri=http://localhost:8889"
                 + "&scope=manage_videos";
 
@@ -96,8 +101,8 @@ public class DailymotionUploadService {
 
         RequestBody body = new FormBody.Builder()
                 .add("grant_type", "authorization_code")
-                .add("client_id", AppConfig.DAILYMOTION_API_KEY)
-                .add("client_secret", AppConfig.DAILYMOTION_API_SECRET)
+                .add("client_id", apiKey)
+                .add("client_secret", apiSecret)
                 .add("redirect_uri", "http://localhost:8889")
                 .add("code", code[0])
                 .build();
@@ -113,7 +118,7 @@ public class DailymotionUploadService {
             JsonNode json = mapper.readTree(raw);
             tokenFile.getParentFile().mkdirs();
             mapper.writeValue(tokenFile, json);
-            System.out.println("Token saved to " + AppConfig.DAILYMOTION_TOKEN);
+            System.out.println("Token saved to " + tokenFilePath);
             return json.get("access_token").asText();
         }
     }
@@ -170,6 +175,7 @@ public class DailymotionUploadService {
             .add("channel", "fun")
             .add("published", "true")
             .add("private", "false")
+            .add("is_created_for_kids", "false")
             .build();
 
         Request request = new Request.Builder()

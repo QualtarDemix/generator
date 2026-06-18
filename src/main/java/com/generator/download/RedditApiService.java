@@ -28,7 +28,9 @@ public class RedditApiService {
     private static final List<String> SUBREDDITS = List.of(
         "nextfuckinglevel", "PublicFreakout",
         "interestingasfuck", "Unexpected", "maybemaybemaybe",
-        "AnimalsBeingBros", "WatchPeopleDieInside", "funny"
+        "AnimalsBeingBros", "WatchPeopleDieInside", "funny",
+        // India-focused — high engagement from Indian audience
+        "cricket", "india", "dankinindia", "IndianStreetBets"
     );
 
     // Matches the [link] anchor in RSS HTML content after XML entity decoding
@@ -52,7 +54,7 @@ public class RedditApiService {
                 List<VideoPost> posts = fetchSubreddit(subreddit);
                 all.addAll(posts);
                 System.out.println("  r/" + subreddit + ": " + posts.size() + " video(s)");
-                Thread.sleep(1200);
+                Thread.sleep(3000);
             } catch (Exception e) {
                 System.err.println("  r/" + subreddit + ": error — " + e.getMessage());
             }

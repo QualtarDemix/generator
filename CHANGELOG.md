@@ -5,6 +5,401 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-18 (37)
+
+### Config — Instagram disabled for all workers
+
+Cleared `userId` and `accessToken` for Instagram in all three workers in `workers.json`. Lazy Ninja never had proper Instagram credentials (was reusing Facebook token). Media Neutek Instagram also disabled until a clean test run is done. Instagram will be skipped silently by `isConfigured()`.
+
+---
+
+## 2026-06-18 (36)
+
+### UI — Dashboard platform bar segment colors fixed
+
+- Green (#4caf50) for successful segments when budget is not full
+- Blue (#2196f3) for successful segments when budget is complete or overloaded
+- Red (#ef5350) for failed segments always
+- Blue border on bar track when complete (used >= max); amber border when overloaded (used > max)
+- Fixed `UnsupportedOperationException`: `List.of()` (immutable) was being sorted — wrapped in `new ArrayList<>()` before sorting
+
+---
+
+## 2026-06-18 (35)
+
+### Feature — Instagram re-enabled in OrchestratorMain and AccountWorker
+
+Uncommented `instagram-reel` in both files. ngrok starts automatically as a subprocess (no manual step needed) — kills existing instance, binds port 8090, tears down after upload.
+
+---
+
+## 2026-06-18 (34)
+
+### UI — Dashboard bars now show chronological success/fail segments
+
+Platform bars now render each upload attempt as an individual green (success) or red (fail) segment in the order they happened, instead of an aggregated gradient. Server sends ordered `attempts[]` array per platform. Empty budget slots shown as dark segments.
+
+---
+
+## 2026-06-18 (33)
+
+### Fix — OrchestratorMain: run all workers, not just worker1
+
+`OrchestratorMain` was hardcoded to `workers[0]` — worker2 (Lazy Ninja) never ran Facebook/Dailymotion. Refactored to loop over all enabled workers via new `runWorker()` method. Each worker uses its own `uploadLogPath()` (e.g. `upload_log_worker2.json`) so the same video can be posted to both worker1's and worker2's Facebook pages independently.
+
+---
+
+## 2026-06-18 (32)
+
+### Docs — README fully rewritten
+
+Complete rewrite of README.md covering: architecture diagram, all content sources and subreddits, full platform status (active/inactive/rejected) with earnings notes, 10-month earnings projection table, workers config, project structure, and related projects.
+
+---
+
+## 2026-06-18 (31)
+
+### Fix — Reddit 429 rate limiting: increased inter-subreddit delay 1.2s → 3s
+
+Adding 4 Indian subreddits (now 12 total) caused Reddit to 429-throttle the RSS fetcher, starving the video pool. Increased sleep between subreddit requests from 1200ms to 3000ms.
+
+---
+
+## 2026-06-18 (30)
+
+### generator-browser — corrected Bilibili upload selectors (live DOM inspection)
+
+Inspected the live Bilibili creator center DOM via Chrome DevTools Protocol. Fixed all selectors:
+- Title: `input.input-val[placeholder='请输入稿件标题']` (was generic `input.input-val`)
+- Description: `div.ql-editor` Quill editor (was wrong `textarea.input-val` — no textarea exists)
+- Submit: `span.submit-add` (was wrong `.submit-btn` — actual element is a span, text 立即投稿)
+- Added popup dismissal for 知道了 dialog on page load
+- Removed upload-progress wait — Bilibili allows submitting before upload finishes
+
+---
+
+## 2026-06-18 (29)
+
+### generator-browser — persistent Chrome profile, removed cookie JSON
+
+`BrowserUploadService`: added `--user-data-dir` pointing to `~/.config/generator-browser/chrome-profile`. Chrome now reuses the same profile across runs so Bilibili session stays logged in — no new blank browser each time.
+
+`BilibiliUploadService`: removed `loadCookies()`/`saveCookies()` and the `cookiesPath` field. Chrome's own profile handles session persistence. Constructor is now no-arg.
+
+---
+
+## 2026-06-18 (28)
+
+### Feature — Indian audience targeting: subreddits + Google Trends geo
+
+`RedditApiService`: added 4 India-focused subreddits — `cricket`, `india`, `dankinindia`, `IndianStreetBets` — alongside the existing Western ones. These pull in India-relevant native Reddit video content.
+
+`TrendingHashtagService`: switched Google Trends API from `geo=US` to `geo=IN` (India) so trending hashtags reflect Indian trends. Updated fallback tags to India-focused (`#india #cricket #bollywood #desi`). This signals the YouTube/Instagram algorithm to push content to Indian viewers.
+
+---
+
+## 2026-06-15 (27)
+
+### New project — generator-browser (Selenium-based uploads)
+
+Created separate `/generator-browser/` project to keep browser automation isolated from the main pipeline. Includes `BrowserUploadService` base class (stealth Chrome setup), `BilibiliUploadService` (cookie-based session, web UI upload), and `BrowserMain` entry point. Run via `./run.sh bilibili <video> <title>`. First run opens browser for manual login and saves cookies.
+
+---
+
+## 2026-06-15 (26)
+
+### Config — worker2 YouTube: separate Google Cloud project for independent quota
+
+Created new Google Cloud project for Lazy Ninja (worker2) to avoid sharing YouTube API quota (10k units/day) with worker1. Added `client_secrets.json` at `tokens/worker2/client_secrets.json`. Updated `workers.json` to point worker2 to its own secrets file.
+
+---
+
+## 2026-06-15 (25)
+
+### Feature — YouTubeUploadService: per-worker secrets file support
+
+Added `secretsFile` parameter to `YouTubeUploadService` constructor. Existing single-arg constructor defaults to `client_secrets.json` for backward compat. `WorkerConfig.YoutubeWorkerConfig` now has `secretsFile` field with `resolvedSecretsFile()` helper. `AccountWorker` passes the resolved path on init.
+
+---
+
+## 2026-06-15 (24)
+
+### Fix — InstagramUploadService: revert to ngrok, fix port conflict
+
+Reverted transfer.sh approach (IPv6 connection failures). Restored local HTTP server + ngrok flow but fixed root cause: now kills any existing ngrok process before starting fresh on dedicated port 8090. Eliminates conflict with shorts-ui ngrok on 8081. `getNgrokUrl()` retries 10x with 1s delay.
+
+---
+
+## 2026-06-15 (23)
+
+### Chore — OrchestratorMain + AccountWorker: comment out instagram-reel (temp)
+
+Commented out instagram-reel in both orchestrator and AccountWorker for isolated testing. All other platforms remain active.
+
+---
+
+## 2026-06-10 (21)
+
+### Chore — remove Snapchat from dashboard PLATFORM_LIMITS
+No longer shows in dashboard until API access is approved.
+
+---
+
+## 2026-06-10 (20)
+
+### Chore — comment out Snapchat uploader in AccountWorker
+Business API requires allowlisting + spend-ready account. Disabled until approved.
+
+---
+
+## 2026-06-10 (19)
+
+### Fix — Snapchat: handle port 8080 already in use after timeout
+
+`srv.stop(0)` on auth timeout doesn't release the port immediately, causing "address already in use" on the next run. Now retries binding up to 10 times with 2s delay. Also changed `srv.stop(0)` → `srv.stop(1)` everywhere to allow connections to drain.
+
+---
+
+## 2026-06-10 (18)
+
+### Fix — Snapchat: use login/oauth2/authorize for Business API client
+
+Business API OAuth uses `login/oauth2/authorize`, not `accounts/oauth2/auth` (which is Snap Kit only).
+
+---
+
+## 2026-06-10 (17)
+
+### Config — Snapchat: new Business API client credentials
+
+Updated `SNAPCHAT_CLIENT_ID` to `2bf953aa` and `SNAPCHAT_CLIENT_SECRET` to new value from Business portal app "Generator".
+
+---
+
+## 2026-06-10 (16)
+
+### Fix — Snapchat: switch redirect URI to HTTPS ngrok URL
+
+Business API requires HTTPS redirect URIs (rejects http://localhost). Updated `REDIRECT_URI` in `SnapchatUploadService` and `AppConfig` to `https://cosponsor-subsoil-purr.ngrok-free.dev/api/snapchat/callback`.
+
+---
+
+## 2026-06-10 (15)
+
+### Fix — Snapchat: rewrite using correct Public Profile API docs
+
+Read official docs at developers.snap.com/api/marketing-api/Public-Profile-API/ProfileAssetManagement. Previous code had wrong field names and wrong upload format.
+
+- Auth URL: `accounts/oauth2/auth` + scope `snapchat-profile-api` (confidential client)
+- Token URL: `login/oauth2/access_token` + Basic auth (confirmed working)
+- Create container: `POST businessapi.snapchat.com/v1/public_profiles/{id}/media` with `type`, `key`, `iv` (not `media_type`/`encryption_key_iv`)
+- Upload: `POST /us/v1/.../multipart-upload` with `action=ADD` + `part_number` + `file` (multipart form), then `action=FINALIZE`
+- Spotlight: `POST /v1/public_profiles/{id}/spotlights` with `media_id`, `description`, `locale`
+
+---
+
+## 2026-06-10 (14)
+
+### Fix — Snapchat: restore correct token URL for confidential client
+
+`accounts/oauth2/token` is the public-client token URL — returns HTML for confidential clients. Reverted `OAUTH_TOKEN_URL` to `login/oauth2/access_token` which is the confidential client token URL that was already confirmed working. Auth URL stays `accounts/oauth2/auth`. Upload endpoints stay `kit.snapchat.com/v1/media` + `kit.snapchat.com/v1/spotlight`.
+
+---
+
+## 2026-06-10 (13)
+
+### Fix — Snapchat: revert to confidential client + Basic auth, keep Creative Kit endpoints
+
+Public client PKCE failed with "Invalid client_secret" — Snap's token endpoint requires client_secret even without PKCE. Reverted token exchange to confidential client `bcdf56da` + Basic auth. Kept correct token URL (`accounts/oauth2/token`) and Creative Kit upload endpoints (`kit.snapchat.com/v1/media` + `kit.snapchat.com/v1/spotlight`).
+
+---
+
+## 2026-06-10 (12)
+
+### Fix — Snapchat: complete rewrite to match working shorts-ui test project
+
+Found working Snapchat implementation in `/IdeaProjects/test/shorts-ui`. Ported the correct approach:
+
+- **Token URL**: `accounts.snapchat.com/accounts/oauth2/token` (was `login/oauth2/access_token`)
+- **Auth**: PKCE (code_verifier + S256 code_challenge), Public Client ID `44cac0b7`, no client_secret
+- **Scope**: `https://auth.snapchat.com/oauth2/api/user.display_name`
+- **Upload**: `POST kit.snapchat.com/v1/media` (multipart) → media_id → `POST kit.snapchat.com/v1/spotlight`
+- Removed: AES encryption, chunk upload, publisher profile discovery, api.snapkit.com endpoints
+- `AppConfig`: `SNAPCHAT_CLIENT_ID` switched to Public client `44cac0b7`, secret cleared
+- Deleted stale `snapchat_token.json` to force fresh auth
+
+---
+
+## 2026-06-10 (11)
+
+### Fix — Snapchat: add /me fallback for publisherId discovery
+
+`GET /publishers` returns `[]` — account has no Story Studio publisher profile. Added step 2: call `GET https://kit.snapchat.com/v1/me?fields=external_id` to get the user's Snapchat external_id, which may serve as the publisher ID. All three attempts (publishers → me → fallbackPublisherId) now fully logged to console.
+
+---
+
+## 2026-06-10 (10)
+
+### Fix — Snapchat publisherId fallback + dashboard detailed logs
+
+- `SnapchatUploadService`: `GET /publishers` now falls back to configured `publicProfileId` if the endpoint returns empty (instead of throwing). Fixes "No publishers found for this account: []"
+- `AccountWorker`: run summary table rows are now also written to `runEvents` via `tracker.logEvent`, so they appear in the dashboard log pane. Per-platform status + reason + budget bar, and all-time totals per platform, are all logged.
+
+---
+
+## 2026-06-10 (9)
+
+### Fix — Snapchat: complete rewrite to use correct Snap Kit Publisher API
+
+Root cause confirmed: code was hitting `businessapi.snapchat.com` (Marketing API) with wrong scope `snapchat-profile-api` — neither matches the user's Snap Kit app. The app is Snap Kit with Story Studio API permission.
+
+- `SnapchatUploadService`: full rewrite
+  - OAuth auth URL changed from `/login/oauth2/authorize` to `/accounts/oauth2/auth` (Snap Kit endpoint — this was the actual cause of "Failed to load authorisation data")
+  - Scope changed from `snapchat-profile-api` to `https://auth.snapchat.com/oauth2/api/story-studio`
+  - API base changed from `businessapi.snapchat.com/v1` to `api.snapkit.com/v1/stories/studio`
+  - Upload flow replaced: no more AES-256-CBC encryption, no chunk upload
+  - New flow: GET `/publishers` (discover publisherId) → GET `/publisher/{id}/media/upload-url` (pre-signed URL) → PUT file → POST `upload-complete?mediaProfile=singleVideoStory` → POST `story/{mediaLibraryId}`
+- `AppConfig`: updated comment on `SNAPCHAT_CLIENT_ID` to clarify it is the Confidential client for Snap Kit (not Business API)
+
+---
+
+## 2026-06-10 (8)
+
+### Fix — Snapchat: restore auth code flow + add required AES-256-CBC media encryption; fix log timestamps and platform labels
+
+- `SnapchatUploadService`: reverted from client_credentials back to authorization_code (Business API Public Profile scope requires it). client_credentials was wrong — auth page error was caused by using wrong URL (`/accounts/oauth2/auth` = Snap Kit) instead of `/login/oauth2/authorize` (Business API)
+- `SnapchatUploadService`: added AES-256-CBC encryption of media before upload (Snap requirement). Generates random 32-byte key + 16-byte IV per upload, encrypts to temp file, passes `encryption_key_iv` = `base64(key):base64(iv)` in container creation, deletes temp file after upload
+- Chunk size increased from 5 MB to 32 MB (Snap documented max)
+- Dashboard log pane: timestamps now in local time (`new Date(r.at).toLocaleTimeString`) instead of raw UTC substring
+- Dashboard log pane: `[platform]` label now shown in event log entries
+
+---
+
+## 2026-06-10 (7)
+
+### Fix — Snapchat auth switched from authorization_code to client_credentials
+
+Business Manager Confidential Clients use server-to-server `client_credentials` grant — they cannot do the interactive browser OAuth flow (authorization_code), which caused "Failed to load authorisation data". Removed the callback HTTP server, browser open, and redirect URI. `getAccessToken()` now POSTs directly to the token endpoint with Basic auth. Token cached to file with `expires_at`; reused until 60s before expiry.
+
+---
+
+## 2026-06-10 (6)
+
+### Fix — Restore budget summary header in dashboard log pane
+
+Restored the three-section log pane layout: budget summary bar (📊 platform used/max with colour coding) → run events (ASC) → session action logs. Budget data read from `window._lastWorkers` cache to avoid extra API calls.
+
+---
+
+## 2026-06-10 (5)
+
+### Feature — Dashboard log pane now shows full run detail (skip reasons, ok/fail/complete)
+
+- `SimpleTracker.logEvent(type, platform, message)`: appends structured run events to a new `runEvents` array in the log file (capped at 500 entries). Called from `AccountWorker` at: run start, per-platform skip (rate-limit / budget-full / pool-empty), upload OK, upload FAIL, run complete summary
+- `DashboardMain.recentEventsJson`: includes `runEvents` entries in the sorted recent events list
+- `DashboardMain` JS: renders `event` type entries with colour-coded prefix ([OK] green / [FAIL] red / [SKIP] orange / [RUN] grey)
+
+---
+
+## 2026-06-10 (4)
+
+### Config — Snapchat publicProfileId set for worker1 and worker2
+
+`workers.json`: `publicProfileId` filled with `9c60e845-10be-4d71-8acc-1c4ab88c9cb8` for worker1 (production) and worker2 (staging). Snapchat will now pass `isConfigured()` and appear in the uploaders map.
+
+---
+
+## 2026-06-10 (3)
+
+### Fix — Dashboard log pane showing empty / oldest events; add per-run summary to AccountWorker
+
+- `renderLogPane`: events were rendered DESC (newest first) but `scrollTop = scrollHeight` scrolled to the bottom, showing oldest events. Fixed by reversing to ASC order so newest is at the bottom where the scroll lands
+- `renderLogPane`: eliminated redundant API calls per render by pre-fetching recent events in `loadWorkers` and caching in `recentEventsCache`
+- `recentEventsJson` (server) + JS: rate limit events stored as `coolUntil` but read as `resetAt` — fixed both sides
+- `AccountWorker.run()`: added full end-of-run summary table (per-platform: this run result, skip reason, today's budget bar) matching `OrchestratorMain` style, plus all-time totals block
+- `SimpleTracker.countAll(platform)`: new method returning total uploads across all dates
+- Snapchat skipped: `publicProfileId` is empty in `workers.json` — `isConfigured()` requires it; needs OAuth flow to get the ID
+
+---
+
+## 2026-06-10 (2)
+
+### Fix — Upload logging bugs causing today's uploads to appear as 0
+
+- `SimpleTracker.today` was a field set once at construction — runs spanning midnight logged all uploads under the previous day. Fixed by calling `LocalDate.now().toString()` dynamically in `countToday` and `markUploaded`
+- `AccountWorker`: `tracker.markUploaded()` was inside the upload try/catch — if the log write threw, the successfully uploaded video was incorrectly marked as a failure and released back to pool. Fixed by wrapping the log write in its own try/catch that only warns on failure
+
+---
+
+## 2026-06-10
+
+### Fix — Worker card shows today's upload count from log (not session-only)
+
+`uploadsToday` field added to `/api/workers` response — sums the worker's `daily[today]` entries from its log file (+ legacy `upload_log.json` for worker1). Worker card now shows `Today: N · Session: M` so restarts don't wipe the count.
+
+---
+
+## 2026-06-09 (3)
+
+### Fix — Dashboard run button unresponsive + no visual feedback
+
+- `HttpServer.setExecutor(newCachedThreadPool())` — default single-threaded executor caused concurrent API requests from the refresh loop to queue up, blocking button click requests and preventing `await api(...)` from resolving
+- Log entry now fires **before** the API await so feedback is instant regardless of server response time
+- Run/Force buttons disabled (`disabled` attr) while worker is RUNNING or STOPPING
+- Stop button gains `btn-stop-active` class (red border/text) while worker is running
+
+---
+
+## 2026-06-09 (2)
+
+### Fix — Manual run/force buttons bypass scheduler paused state
+
+`triggerNow` / `forceNow` / `triggerAll` now call `triggerWorker(worker, ignorePaused=true)` so dashboard buttons always fire regardless of paused state. Periodic scheduler fires and catch-up runs pass `false` and still respect the paused flag.
+
+---
+
+## 2026-06-09
+
+### Feature — Snapchat Spotlight upload integration
+
+**New files:**
+- `upload/SnapchatUploadService.java` — full OAuth 2.0 auth-code flow (accounts.snapchat.com) with token refresh; binary chunk upload via Content-Range headers; create media container → upload → finalize → post spotlight via businessapi.snapchat.com/v1; interactive browser auth on first run (callback on port 8080)
+
+**Modified files:**
+- `config/WorkerConfig.java` — added `SnapchatWorkerConfig` record with `clientId`, `clientSecret`, `publicProfileId`, `tokenFile`
+- `config/AppConfig.java` — added `SNAPCHAT_APP_ID`, `SNAPCHAT_CLIENT_ID`, `SNAPCHAT_CLIENT_SECRET` constants; added `"snapchat": PlatformConfig(10,3)` to `PLATFORM_LIMITS`
+- `workers.json` — added `snapchat` block to all three workers; worker1 has clientId pre-filled (secret + publicProfileId pending portal)
+- `AccountWorker.java` — instantiates `SnapchatUploadService` from worker config; wired into uploaders map as `"snapchat"` platform
+- `DashboardMain.java` — added `'snapchat'` entry to `PLAT` config with snapchat.com favicon
+
+**Pending before activation:**
+- ~~Fill `clientSecret` in workers.json~~ — done; Production confidential client `bcdf56da` with secret filled
+- Fill `publicProfileId` in workers.json (obtain via `GET /v1/me/public_profiles` after first OAuth auth)
+
+---
+
+## 2026-06-06
+
+### Feature — Multi-worker upload architecture (v2.0)
+
+**New files:**
+- `workers.json` — array of worker configs; worker1 carries existing credentials (backward-compat tokenDir `./tokens`), workers 2-3 have empty credentials (fill when accounts are ready)
+- `config/WorkerConfig.java` — record for one worker's credentials across all platforms; per-worker `uploadLogPath()` and `runStatePath()`
+- `SharedPool.java` — thread-safe video pool shared by all workers; `ConcurrentLinkedQueue.poll()` for lock-free claiming, `ConcurrentHashMap.putIfAbsent()` for atomic ownership, `claimEligible()` buffers ineligible videos and returns them to the queue
+- `AccountWorker.java` — Runnable per worker; extracts full upload loop from OrchestratorMain; `AtomicBoolean running.compareAndSet` prevents double-fire; `stopRequested` for graceful cancel; per-worker tracker reading from `upload_log_{id}.json`
+- `WorkerScheduler.java` — `ScheduledExecutorService` driving staggered per-worker scheduling; offset = `interval/N × index + noise`; ±15 min daily drift to avoid bot-detection patterns; missed-run catch-up on JVM start
+
+**Modified files:**
+- `upload/YouTubeUploadService.java` — `tokenDir` as constructor param; no-arg constructor delegates to `this("./tokens")`
+- `upload/FacebookUploadService.java` — `pageId` / `userToken` as constructor params; removed `AppConfig` dependency
+- `upload/InstagramUploadService.java` — `userId` / `accessToken` as constructor params; removed hardcoded static finals
+- `upload/DailymotionUploadService.java` — `apiKey` / `apiSecret` / `tokenFilePath` as constructor params; removed `AppConfig` dependency
+- `config/AppConfig.java` — removed per-worker platform credentials (FB, IG, DM); added `WORKERS_CONFIG`, `PlatformConfig` record, `PLATFORM_LIMITS`, `PLATFORM_MAX_SECS` as shared constants
+- `OrchestratorMain.java` — loads worker1 from `workers.json`; `PLATFORM_LIMITS`/`PLATFORM_MAX_SECS` now reference `AppConfig`
+- `DashboardMain.java` — full rewrite; hosts `AccountWorker` instances in-process (no child process spawning); `WorkerScheduler` drives periodic runs; 3-column worker grid with per-worker platform budget bars and run/stop controls; data APIs aggregate across all worker logs
+
+---
+
 ## 2026-06-04
 
 ### Config — Disabled Bluesky

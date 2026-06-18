@@ -4,1503 +4,1316 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.generator.config.AppConfig;
+import com.generator.config.WorkerConfig;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import okhttp3.OkHttpClient;
 
 import java.awt.Desktop;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
+/**
+ * Multi-worker dashboard.
+ * Hosts AccountWorker instances in-process (no child processes).
+ * WorkerScheduler drives periodic runs; HTTP endpoints expose controls.
+ */
 public class DashboardMain {
 
-    private static final int    PORT       = 9090;
-    private static final String LOG_FILE   = "./media/upload_log.json";
-    private static final String RUN_LOG    = "./media/smart_run.log";
-    private static final String STATE_FILE = "./media/.run_state";
+    private static final int PORT = 9090;
 
-    // Must match OrchestratorMain.PLATFORM_LIMITS
-    private static final Map<String, Integer> DAILY_LIMITS = Map.of(
-        "youtube-short", 3, "youtube-video", 2,
-        "instagram-reel", 3,
-        "facebook-reel", 3, "facebook-video", 2,
-        "dailymotion", 12
-    );
+    // ── In-memory worker registry (owned by this process) ─────────────────
+    private static List<AccountWorker> workers;
+    private static WorkerScheduler     scheduler;
+    private static SharedPool          pool;
+    private static ObjectMapper        mapper;
+
+    // ── Startup ───────────────────────────────────────────────────────────
 
     public static void main(String[] args) throws Exception {
+        mapper = new ObjectMapper();
+
+        WorkerConfig[] configs = mapper.readValue(
+                new java.io.File(AppConfig.WORKERS_CONFIG), WorkerConfig[].class);
+
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(Duration.ofSeconds(30))
+                .readTimeout(Duration.ofMinutes(5))
+                .writeTimeout(Duration.ofMinutes(5))
+                .build();
+
+        pool    = new SharedPool(mapper);
+        pool.reload();
+        workers = new ArrayList<>();
+        for (WorkerConfig cfg : configs) {
+            if (cfg.isEnabled()) workers.add(new AccountWorker(cfg, pool, mapper, client));
+            else System.out.println("[Dashboard] Skipping disabled worker: " + cfg.id());
+        }
+
+        scheduler = new WorkerScheduler(workers, mapper);
+        scheduler.start();
+
         HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
-        server.createContext("/",             ex -> { if (!ex.getRequestURI().getPath().equals("/")) { ex.sendResponseHeaders(404,-1); return; } serve(ex, "text/html; charset=utf-8", dashboardHtml().getBytes(StandardCharsets.UTF_8)); });
-        server.createContext("/api/uploads",  ex -> serve(ex, "application/json", uploadsJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/history",  ex -> serve(ex, "application/json", historyJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/downloads",ex -> serve(ex, "application/json", downloadsJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/activity", ex -> serve(ex, "application/json", activityJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/failures", ex -> serve(ex, "application/json", failuresJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/stats",    ex -> serve(ex, "application/json", statsJson().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/log",        ex -> serve(ex, "application/json", logLines().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/cron/status",ex -> serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)));
-        server.createContext("/api/cron/start", ex -> { cronStart();  serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)); });
-        server.createContext("/api/cron/stop",  ex -> { cronStop();   serve(ex, "application/json", cronStatus().getBytes(StandardCharsets.UTF_8)); });
-        server.createContext("/api/run",        ex -> {
-            String q = ex.getRequestURI().getQuery();
-            String plats = ""; boolean forceBudget = false;
-            if (q != null) for (String kv : q.split("&")) {
-                if (kv.startsWith("platforms=")) plats = kv.substring("platforms=".length());
-                if (kv.equals("force_budget=1")) forceBudget = true;
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        server.createContext("/",                  ex -> serve(ex, "text/html; charset=utf-8",
+                dashboardHtml().getBytes(StandardCharsets.UTF_8)));
+        server.createContext("/api/workers",       ex -> serveJson(ex, workersJson()));
+        server.createContext("/api/stats",         ex -> serveJson(ex, statsJson()));
+        server.createContext("/api/uploads",       ex -> serveJson(ex, uploadsJson()));
+        server.createContext("/api/history",       ex -> serveJson(ex, historyJson()));
+        server.createContext("/api/downloads",     ex -> serveJson(ex, downloadsJson()));
+        server.createContext("/api/failures",      ex -> serveJson(ex, failuresJson()));
+        server.createContext("/api/log",           ex -> serveJson(ex, logLines(ex)));
+
+        // Per-worker controls: /api/worker/{id}/run|force|stop
+        server.createContext("/api/worker/", ex -> {
+            String[] parts = ex.getRequestURI().getPath().split("/");
+            if (parts.length >= 5) {
+                String wid = parts[3], action = parts[4];
+                if ("run".equals(action))     scheduler.triggerNow(wid);
+                if ("force".equals(action))   scheduler.forceNow(wid);
+                if ("stop".equals(action))    scheduler.stopWorker(wid);
+                if ("disable".equals(action)) workers.stream().filter(w -> w.workerId().equals(wid)).findFirst().ifPresent(AccountWorker::disable);
+                if ("enable".equals(action))  workers.stream().filter(w -> w.workerId().equals(wid)).findFirst().ifPresent(AccountWorker::enable);
+                if ("recent".equals(action))  { serveJson(ex, recentEventsJson(wid)); return; }
             }
-            serve(ex, "application/json", runNow(plats, forceBudget).getBytes(StandardCharsets.UTF_8));
+            serveJson(ex, workersJson());
         });
-        server.createContext("/api/run/stop", ex -> serve(ex, "application/json", stopRun().getBytes(StandardCharsets.UTF_8)));
+
+        // Global controls
+        server.createContext("/api/run/all",         ex -> { scheduler.triggerAll();    serveJson(ex, workersJson()); });
+        server.createContext("/api/run/stop",        ex -> { workers.forEach(AccountWorker::requestStop); serveJson(ex, workersJson()); });
+        server.createContext("/api/scheduler/pause", ex -> { scheduler.pause();  serveJson(ex, schedulerJson()); });
+        server.createContext("/api/scheduler/resume",ex -> { scheduler.resume(); serveJson(ex, schedulerJson()); });
+        server.createContext("/api/scheduler/status",ex -> serveJson(ex, schedulerJson()));
+
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
         if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI.create("http://localhost:" + PORT));
     }
 
-    private static void serve(com.sun.net.httpserver.HttpExchange ex, String ct, byte[] body) throws java.io.IOException {
+    // ── HTTP helpers ──────────────────────────────────────────────────────
+
+    private static void serve(HttpExchange ex, String ct, byte[] body) throws java.io.IOException {
         ex.getResponseHeaders().set("Content-Type", ct);
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         ex.sendResponseHeaders(200, body.length);
         try (var out = ex.getResponseBody()) { out.write(body); }
     }
+    private static void serveJson(HttpExchange ex, String json) throws java.io.IOException {
+        serve(ex, "application/json", json.getBytes(StandardCharsets.UTF_8));
+    }
 
-    // ── /api/stats ────────────────────────────────────────────────────────────
+    // ── /api/scheduler/status ────────────────────────────────────────────
+
+    private static String schedulerJson() {
+        try {
+            ObjectNode n = mapper.createObjectNode();
+            n.put("paused", scheduler.isPaused());
+            ArrayNode nextRuns = mapper.createArrayNode();
+            for (AccountWorker w : workers) {
+                ObjectNode r = mapper.createObjectNode();
+                r.put("id",        w.workerId());
+                r.put("nextRunAt", scheduler.getNextRunAt(w.workerId()));
+                nextRuns.add(r);
+            }
+            n.set("nextRuns", nextRuns);
+            return mapper.writeValueAsString(n);
+        } catch (Exception e) { return "{}"; }
+    }
+
+    // ── /api/workers — real-time worker states ────────────────────────────
+
+    private static String workersJson() {
+        try {
+            ArrayNode arr = mapper.createArrayNode();
+            String today  = LocalDate.now().toString();
+            for (AccountWorker w : workers) {
+                ObjectNode n = mapper.createObjectNode();
+                n.put("id",        w.workerId());
+                n.put("name",      w.workerName());
+                n.put("status",    w.getStatus().name());
+                n.put("disabled",  w.isDisabled());
+                n.put("uploads",   w.uploadCount());
+                n.put("lastError", w.lastError());
+                // Fall back to persisted state if no run has happened this session
+                String lastRun = w.lastRunAt();
+                if (lastRun == null || lastRun.isEmpty()) {
+                    try {
+                        Path sf = Path.of("./media/.run_state_" + w.workerId());
+                        if (Files.exists(sf)) {
+                            JsonNode st = mapper.readTree(sf.toFile());
+                            String iso = st.path("lastRunAt").asText("");
+                            if (!iso.isEmpty())
+                                lastRun = Instant.parse(iso)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+                        }
+                    } catch (Exception ignored) {}
+                }
+                n.put("lastRunAt", lastRun != null ? lastRun : "");
+
+                // Per-platform budget from this worker's own log
+                ObjectNode budget = mapper.createObjectNode();
+                Path logPath = Path.of("./media/upload_log_" + w.workerId() + ".json");
+                if (Files.exists(logPath)) {
+                    JsonNode log = mapper.readTree(logPath.toFile());
+
+                    // Collect ordered attempts per platform for today
+                    Map<String, List<String[]>> attemptsByPlat = new HashMap<>();
+                    for (JsonNode fileUploads : log.path("uploads")) {
+                        for (JsonNode item : fileUploads) {
+                            String plat = item.path("platform").asText("");
+                            String at   = item.path("uploadedAt").asText("");
+                            try {
+                                String d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                                if (today.equals(d) && !plat.isEmpty())
+                                    attemptsByPlat.computeIfAbsent(plat, k -> new ArrayList<>()).add(new String[]{at, "ok"});
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                    for (JsonNode failList : log.path("failures")) {
+                        for (JsonNode item : failList) {
+                            String plat = item.path("platform").asText("");
+                            String at   = item.path("failedAt").asText("");
+                            try {
+                                String d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                                if (today.equals(d) && !plat.isEmpty())
+                                    attemptsByPlat.computeIfAbsent(plat, k -> new ArrayList<>()).add(new String[]{at, "fail"});
+                            } catch (Exception ignored) {}
+                        }
+                    }
+
+                    AppConfig.PLATFORM_LIMITS.keySet().forEach(plat -> {
+                        int used = log.path("daily").path(today).path(plat).asInt(0);
+                        int max  = AppConfig.PLATFORM_LIMITS.get(plat).dailyMax();
+                        List<String[]> attempts = new ArrayList<>(attemptsByPlat.getOrDefault(plat, List.of()));
+                        attempts.sort(Comparator.comparing(a -> a[0]));
+                        ObjectNode pb = mapper.createObjectNode();
+                        pb.put("used", used);
+                        pb.put("max",  max);
+                        ArrayNode attNode = mapper.createArrayNode();
+                        attempts.forEach(a -> attNode.add(a[1]));
+                        pb.set("attempts", attNode);
+                        budget.set(plat, pb);
+                    });
+                }
+                n.set("budget", budget);
+                n.put("nextRunAt", scheduler.getNextRunAt(w.workerId()));
+
+                // Today's upload count from log (survives dashboard restarts)
+                int uploadsToday = 0;
+                Path logPath2 = Path.of("./media/upload_log_" + w.workerId() + ".json");
+                if (Files.exists(logPath2)) {
+                    try {
+                        JsonNode log2 = mapper.readTree(logPath2.toFile());
+                        for (JsonNode cnt : log2.path("daily").path(today)) uploadsToday += cnt.asInt(0);
+                    } catch (Exception ignored) {}
+                }
+                // Also count from legacy log for worker1
+                if ("worker1".equals(w.workerId())) {
+                    Path legacyLog = Path.of("./media/upload_log.json");
+                    if (Files.exists(legacyLog)) {
+                        try {
+                            JsonNode log2 = mapper.readTree(legacyLog.toFile());
+                            for (JsonNode cnt : log2.path("daily").path(today)) uploadsToday += cnt.asInt(0);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                n.put("uploadsToday", uploadsToday);
+                arr.add(n);
+            }
+            return mapper.writeValueAsString(arr);
+        } catch (Exception e) { return "[]"; }
+    }
+
+    // ── /api/stats — aggregate across all worker logs ─────────────────────
+
     private static String statsJson() {
         try {
-            ObjectMapper m = new ObjectMapper();
-            ObjectNode result = m.createObjectNode();
-            String today = java.time.LocalDate.now().toString();
+            ObjectNode result = mapper.createObjectNode();
+            String today   = LocalDate.now().toString();
+            String weekAgo = LocalDate.now().minusDays(7).toString();
 
-            // Daily limits
-            ObjectNode limits = m.createObjectNode();
-            DAILY_LIMITS.forEach(limits::put);
-            result.set("limits", limits);
+            int totalToday = 0, totalWeek = 0, totalAll = 0, failCount = 0;
+            ObjectNode todayCounts     = mapper.createObjectNode();
+            ObjectNode todayFailCounts = mapper.createObjectNode();
+            ObjectNode limits          = mapper.createObjectNode();
+            AppConfig.PLATFORM_LIMITS.forEach((k, v) -> limits.put(k, v.dailyMax()));
 
-            // Today's upload counts from log
-            ObjectNode todayCounts = m.createObjectNode();
-            Path logPath = Path.of(LOG_FILE);
-            int totalToday = 0, totalWeek = 0, totalAll = 0;
-            String weekAgo = java.time.LocalDate.now().minusDays(7).toString();
-            if (Files.exists(logPath)) {
-                JsonNode log = m.readTree(logPath.toFile());
-                // today counts per platform (daily tracker is authoritative)
-                log.path("daily").path(today).fields().forEachRemaining(e -> todayCounts.put(e.getKey(), e.getValue().asInt(0)));
-                // totalToday = sum of daily tracker (handles old/new platform name variants)
-                for (JsonNode v : todayCounts) totalToday += v.asInt(0);
-                // all-time and week totals from upload records
+            // Aggregate across all worker logs
+            List<Path> logs = new ArrayList<>();
+            logs.add(Path.of("./media/upload_log.json")); // legacy worker1 log
+            for (AccountWorker w : workers)
+                logs.add(Path.of("./media/upload_log_" + w.workerId() + ".json"));
+
+            Set<String> seenLogs = new HashSet<>();
+            for (Path logPath : logs) {
+                String key = logPath.toString();
+                if (!seenLogs.add(key) || !Files.exists(logPath)) continue;
+                JsonNode log = mapper.readTree(logPath.toFile());
+
+                log.path("daily").path(today).fields().forEachRemaining(e ->
+                    todayCounts.put(e.getKey(), todayCounts.path(e.getKey()).asInt(0) + e.getValue().asInt(0)));
+
                 for (JsonNode uploads : log.path("uploads")) {
                     for (JsonNode item : uploads) {
                         totalAll++;
                         String at = item.isObject() ? item.path("uploadedAt").asText("") : "";
-                        if (!at.isEmpty() && at.substring(0,10).compareTo(weekAgo) >= 0) totalWeek++;
-                    }
-                }
-            }
-            result.set("todayCounts", todayCounts);
-            result.put("totalToday", totalToday);
-            result.put("totalWeek", totalWeek);
-            result.put("totalAll", totalAll);
-
-            // Failure counts — total and per-platform for today
-            int failCount = 0;
-            ObjectNode todayFailCounts = m.createObjectNode();
-            if (Files.exists(logPath)) {
-                JsonNode log = m.readTree(logPath.toFile());
-                for (JsonNode fa : log.path("failures")) failCount += fa.size();
-                log.path("failures").fields().forEachRemaining(e -> {
-                    for (JsonNode item : e.getValue()) {
-                        String at   = item.path("failedAt").asText("");
-                        String plat = item.path("platform").asText("");
-                        // failedAt is a UTC Instant — convert to local date before comparing
-                        String failDate = "";
-                        try { failDate = java.time.Instant.parse(at)
-                                .atZone(java.time.ZoneId.systemDefault())
-                                .toLocalDate().toString(); } catch (Exception ignored) {}
-                        if (today.equals(failDate) && !plat.isEmpty())
-                            todayFailCounts.put(plat, todayFailCounts.path(plat).asInt(0) + 1);
-                    }
-                });
-            }
-            result.put("failures", failCount);
-            result.set("todayFailCounts", todayFailCounts);
-
-            // Today's upload/failure sequence per platform (for per-slot bar coloring)
-            // Each entry is "ok" or "fail", ordered by timestamp
-            if (Files.exists(logPath)) {
-                JsonNode log = m.readTree(logPath.toFile());
-                java.util.Map<String, java.util.List<long[]>> events = new java.util.HashMap<>(); // platform -> [[ts, 0=ok/1=fail]]
-                log.path("uploads").fields().forEachRemaining(fileEntry -> {
-                    for (JsonNode item : fileEntry.getValue()) {
-                        if (!item.isObject()) continue;
-                        String plat = item.path("platform").asText("");
-                        String at   = item.path("uploadedAt").asText("");
-                        if (plat.isEmpty() || at.isEmpty()) continue;
-                        try {
-                            java.time.Instant inst = java.time.Instant.parse(at);
-                            String d = inst.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString();
-                            if (today.equals(d)) events.computeIfAbsent(plat, k -> new java.util.ArrayList<>()).add(new long[]{inst.toEpochMilli(), 0});
-                        } catch (Exception ignored) {}
-                    }
-                });
-                log.path("failures").fields().forEachRemaining(fileEntry -> {
-                    for (JsonNode item : fileEntry.getValue()) {
-                        String plat = item.path("platform").asText("");
-                        String at   = item.path("failedAt").asText("");
-                        if (plat.isEmpty() || at.isEmpty()) continue;
-                        try {
-                            java.time.Instant inst = java.time.Instant.parse(at);
-                            String d = inst.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString();
-                            if (today.equals(d)) events.computeIfAbsent(plat, k -> new java.util.ArrayList<>()).add(new long[]{inst.toEpochMilli(), 1});
-                        } catch (Exception ignored) {}
-                    }
-                });
-                ObjectNode todaySequence = m.createObjectNode();
-                events.forEach((plat, list) -> {
-                    list.sort(java.util.Comparator.comparingLong(a -> a[0]));
-                    ArrayNode seq = m.createArrayNode();
-                    list.forEach(e -> seq.add(e[1] == 0 ? "ok" : "fail"));
-                    todaySequence.set(plat, seq);
-                });
-                result.set("todaySequence", todaySequence);
-            }
-
-            // Run state
-            long lastRunTs = 0; int runsToday = 0; int nextGapMin = 0;
-            Path stPath = Path.of(STATE_FILE);
-            if (Files.exists(stPath)) {
-                List<String> lines = Files.readAllLines(stPath);
-                if (lines.size() >= 3 && today.equals(lines.get(0).trim())) {
-                    runsToday = Integer.parseInt(lines.get(1).trim());
-                    lastRunTs = Long.parseLong(lines.get(2).trim());
-                    if (lines.size() >= 4) nextGapMin = Integer.parseInt(lines.get(3).trim());
-                }
-            }
-            if (nextGapMin <= 0) nextGapMin = 150; // default display fallback
-            // Detect active run from lock file
-            String runState = "idle";
-            Path lockPath = Path.of("./media/.run_lock");
-            if (Files.exists(lockPath)) {
-                try { runState = "running-" + Files.readString(lockPath).trim(); } catch (Exception ignored) { runState = "running"; }
-            }
-
-            // Count today's runs by type from run history
-            int runsManual = 0, runsScheduled = 0, runsForce = 0;
-            Path histPath = Path.of("./media/.run_history.json");
-            if (Files.exists(histPath)) {
-                JsonNode hist = m.readTree(histPath.toFile());
-                for (JsonNode run : hist.path("runs")) {
-                    if (today.equals(run.path("date").asText(""))) {
-                        switch (run.path("runType").asText("")) {
-                            case "manual":    runsManual++;    break;
-                            case "scheduled":
-                            case "catchup":   runsScheduled++; break;
-                            case "force":     runsForce++;     break;
+                        if (!at.isEmpty()) {
+                            String d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                            if (today.equals(d))                      totalToday++;
+                            if (d.compareTo(weekAgo) >= 0)            totalWeek++;
                         }
                     }
                 }
+
+                for (JsonNode fa : log.path("failures")) failCount += fa.size();
+                log.path("failures").fields().forEachRemaining(fEntry -> {
+                    for (JsonNode item : fEntry.getValue()) {
+                        String plat = item.path("platform").asText("");
+                        String at   = item.path("failedAt").asText("");
+                        try {
+                            String d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                            if (today.equals(d) && !plat.isEmpty())
+                                todayFailCounts.put(plat, todayFailCounts.path(plat).asInt(0) + 1);
+                        } catch (Exception ignored) {}
+                    }
+                });
             }
 
-            result.put("lastRunTs",    lastRunTs);
-            result.put("runsToday",    runsToday);
-            result.put("runsManual",   runsManual);
-            result.put("runsScheduled", runsScheduled);
-            result.put("runsForce",    runsForce);
-            result.put("nextGapMin",   nextGapMin);
-            result.put("nextRunTs",    lastRunTs > 0 ? lastRunTs + (long) nextGapMin * 60 : 0);
-            result.put("runState",     runState);
+            // Count downloaded videos on disk across all sources
+            int dlCount = 0;
+            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+                Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
+                if (!Files.exists(metaFile)) continue;
+                JsonNode videos = mapper.readTree(metaFile.toFile());
+                if (videos.isArray()) {
+                    for (JsonNode v : videos) {
+                        String file = v.path("downloadedFile").asText("");
+                        if (!file.isEmpty() && Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file)))
+                            dlCount++;
+                    }
+                }
+            }
 
-            return m.writeValueAsString(result);
+            result.set("limits",          limits);
+            result.set("todayCounts",     todayCounts);
+            result.set("todayFailCounts", todayFailCounts);
+            result.put("totalToday",      totalToday);
+            result.put("totalWeek",       totalWeek);
+            result.put("totalAll",        totalAll);
+            result.put("failures",        failCount);
+            result.put("totalDownloads",  dlCount);
+            result.put("workerCount",     workers.size());
+            result.put("activeWorkers",   (int) workers.stream().filter(AccountWorker::isRunning).count());
+            return mapper.writeValueAsString(result);
         } catch (Exception e) { return "{}"; }
     }
 
-    // ── /api/uploads ──────────────────────────────────────────────────────────
+    // ── /api/uploads ──────────────────────────────────────────────────────
+
     private static String uploadsJson() {
         try {
-            Path p = Path.of(LOG_FILE);
-            if (!Files.exists(p)) return "[]";
-            ObjectMapper m = new ObjectMapper();
-            JsonNode log = m.readTree(p.toFile());
+            // Source thumbnail lookup from metadata
+            Map<String, String> thumbMap    = new HashMap<>();
+            Map<String, String> videoUrlMap = new HashMap<>();
+            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+                Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
+                if (!Files.exists(metaFile)) continue;
+                JsonNode videos = mapper.readTree(metaFile.toFile());
+                if (!videos.isArray()) continue;
+                for (JsonNode v : videos) {
+                    String file = v.path("downloadedFile").asText("");
+                    if (!file.isEmpty()) {
+                        thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
+                        videoUrlMap.put(file, v.path("videoUrl").asText(""));
+                    }
+                }
+            }
+
             Map<String, List<ObjectNode>> byDate = new TreeMap<>(Comparator.reverseOrder());
-            log.path("uploads").fields().forEachRemaining(e -> {
-                String file = e.getKey();
-                for (JsonNode item : e.getValue()) {
-                    ObjectNode u = m.createObjectNode();
-                    u.put("videoFile", file);
-                    if (item.isTextual()) {
-                        u.put("platform",""); u.put("uploadedAt",""); u.put("url",""); u.put("title","(legacy)"); u.put("description",""); u.put("hashtags","");
-                        byDate.computeIfAbsent("unknown", k -> new ArrayList<>()).add(u);
-                    } else {
-                        String at = item.path("uploadedAt").asText("");
+            List<Path> logs = allLogs();
+            Set<String> seenLogs = new HashSet<>();
+            for (Path p : logs) {
+                if (!seenLogs.add(p.toString()) || !Files.exists(p)) continue;
+                JsonNode log = mapper.readTree(p.toFile());
+                log.path("uploads").fields().forEachRemaining(e -> {
+                    String file = e.getKey();
+                    for (JsonNode item : e.getValue()) {
+                        ObjectNode u = mapper.createObjectNode();
+                        u.put("videoFile", file);
+                        String at = item.isObject() ? item.path("uploadedAt").asText("") : "";
+                        u.put("platform",     item.isObject() ? item.path("platform").asText()  : "");
+                        u.put("uploadedAt",   at);
+                        u.put("url",          item.isObject() ? item.path("url").asText("")      : "");
+                        u.put("title",        item.isObject() ? item.path("title").asText("")    : "");
+                        u.put("hashtags",     item.isObject() ? item.path("hashtags").asText("") : "");
+                        u.put("thumbnailUrl", thumbMap.getOrDefault(file, ""));
+                        u.put("videoUrl",     videoUrlMap.getOrDefault(file, ""));
+                        String d = "unknown";
+                        try { d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString(); } catch (Exception ignored) {}
+                        byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(u);
+                    }
+                });
+            }
+            ArrayNode result = mapper.createArrayNode();
+            byDate.forEach((date, list) -> {
+                list.sort((a, b) -> b.path("uploadedAt").asText("").compareTo(a.path("uploadedAt").asText("")));
+                ObjectNode g = mapper.createObjectNode(); g.put("date", date);
+                ArrayNode arr = mapper.createArrayNode(); list.forEach(arr::add); g.set("uploads", arr);
+                result.add(g);
+            });
+            return mapper.writeValueAsString(result);
+        } catch (Exception e) { return "[]"; }
+    }
+
+    // ── /api/history ──────────────────────────────────────────────────────
+
+    private static String historyJson() {
+        try {
+            // Build filename → thumbnailUrl/videoUrl lookup from metadata
+            Map<String, String> thumbMap    = new HashMap<>();
+            Map<String, String> videoUrlMap = new HashMap<>();
+            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+                Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
+                if (!Files.exists(metaFile)) continue;
+                JsonNode videos = mapper.readTree(metaFile.toFile());
+                if (!videos.isArray()) continue;
+                for (JsonNode v : videos) {
+                    String file = v.path("downloadedFile").asText("");
+                    if (!file.isEmpty()) {
+                        thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
+                        videoUrlMap.put(file, v.path("videoUrl").asText(""));
+                    }
+                }
+            }
+
+            Map<String, List<ObjectNode>> byFile = new LinkedHashMap<>();
+            Set<String> seenLogs = new HashSet<>();
+            for (Path p : allLogs()) {
+                if (!seenLogs.add(p.toString()) || !Files.exists(p)) continue;
+                JsonNode log = mapper.readTree(p.toFile());
+                log.path("uploads").fields().forEachRemaining(e -> {
+                    List<ObjectNode> list = byFile.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
+                    for (JsonNode item : e.getValue()) {
+                        if (!item.isObject()) continue;
+                        ObjectNode u = mapper.createObjectNode();
                         u.put("platform",    item.path("platform").asText());
-                        u.put("uploadedAt",  at);
+                        u.put("uploadedAt",  item.path("uploadedAt").asText(""));
                         u.put("url",         item.path("url").asText(""));
                         u.put("title",       item.path("title").asText(""));
                         u.put("description", item.path("description").asText(""));
                         u.put("hashtags",    item.path("hashtags").asText(""));
-                        // Use local date (not UTC substring) so Today tab matches local clock
-                        String localDate = "unknown";
-                        try { localDate = java.time.Instant.parse(at)
-                                .atZone(java.time.ZoneId.systemDefault())
-                                .toLocalDate().toString(); } catch (Exception ignored) {}
-                        byDate.computeIfAbsent(localDate, k->new ArrayList<>()).add(u);
+                        list.add(u);
                     }
-                }
-            });
-            ArrayNode result = m.createArrayNode();
-            byDate.forEach((date, list) -> {
-                list.sort((a, b) -> b.path("uploadedAt").asText("").compareTo(a.path("uploadedAt").asText("")));
-                ObjectNode g = m.createObjectNode(); g.put("date", date);
-                ArrayNode arr = m.createArrayNode(); list.forEach(arr::add); g.set("uploads", arr);
-                result.add(g);
-            });
-            return m.writeValueAsString(result);
-        } catch (Exception e) { return "[]"; }
-    }
-
-    // ── /api/history ──────────────────────────────────────────────────────────
-    private static String historyJson() {
-        try {
-            Path p = Path.of(LOG_FILE);
-            if (!Files.exists(p)) return "[]";
-            ObjectMapper m = new ObjectMapper();
-            JsonNode log = m.readTree(p.toFile());
-            // Build per-video rows
-            Map<String, List<ObjectNode>> byFile = new LinkedHashMap<>();
-            log.path("uploads").fields().forEachRemaining(e -> {
-                List<ObjectNode> list = new ArrayList<>();
-                for (JsonNode item : e.getValue()) {
-                    if (!item.isObject()) continue;
-                    ObjectNode u = m.createObjectNode();
-                    u.put("platform",   item.path("platform").asText());
-                    u.put("uploadedAt", item.path("uploadedAt").asText(""));
-                    u.put("url",        item.path("url").asText(""));
-                    u.put("title",      item.path("title").asText(""));
-                    list.add(u);
-                }
-                if (!list.isEmpty()) byFile.put(e.getKey(), list);
-            });
-            // Sort videos by latest upload descending
-            ArrayNode result = m.createArrayNode();
+                });
+            }
+            ArrayNode result = mapper.createArrayNode();
             byFile.entrySet().stream()
                 .sorted((a, b) -> {
-                    String latA = a.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
-                    String latB = b.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
-                    return latB.compareTo(latA);
-                })
-                .forEach(e -> {
-                    ObjectNode row = m.createObjectNode();
-                    row.put("videoFile", e.getKey());
-                    String latestAt = e.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
-                    row.put("latestAt", latestAt);
-                    String title = e.getValue().stream().map(n -> n.path("title").asText("")).filter(t -> !t.isEmpty()).findFirst().orElse("");
-                    row.put("title", title);
-                    row.put("uploadCount", e.getValue().size());
-                    // Sort individual uploads latest first
-                    ArrayNode uploads = m.createArrayNode();
+                    String la = a.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
+                    String lb = b.getValue().stream().map(n -> n.path("uploadedAt").asText("")).max(String::compareTo).orElse("");
+                    return lb.compareTo(la);
+                }).forEach(e -> {
+                    String vf = e.getKey();
+                    ObjectNode row = mapper.createObjectNode();
+                    row.put("videoFile",    vf);
+                    row.put("uploadCount",  e.getValue().size());
+                    row.put("thumbnailUrl", thumbMap.getOrDefault(vf, ""));
+                    row.put("videoUrl",     videoUrlMap.getOrDefault(vf, ""));
+                    row.put("title", e.getValue().stream().map(n -> n.path("title").asText(""))
+                            .filter(t -> !t.isEmpty()).findFirst().orElse(""));
+                    row.put("hashtags", e.getValue().stream().map(n -> n.path("hashtags").asText(""))
+                            .filter(h -> !h.isEmpty()).findFirst().orElse(""));
+                    ArrayNode uploads = mapper.createArrayNode();
                     e.getValue().stream()
                         .sorted((a, b) -> b.path("uploadedAt").asText("").compareTo(a.path("uploadedAt").asText("")))
                         .forEach(uploads::add);
                     row.set("uploads", uploads);
                     result.add(row);
                 });
-            return m.writeValueAsString(result);
+            return mapper.writeValueAsString(result);
         } catch (Exception e) { return "[]"; }
     }
 
-    // ── /api/downloads ────────────────────────────────────────────────────────
+    // ── /api/downloads ────────────────────────────────────────────────────
+
     private static String downloadsJson() {
         try {
-            ObjectMapper m = new ObjectMapper();
+            ObjectMapper m = mapper;
             ArrayNode result = m.createArrayNode();
-            // file -> list of {platform, url} objects
             Map<String, List<ObjectNode>> uploadedPlatforms = new HashMap<>();
-            Path logPath = Path.of(LOG_FILE);
-            if (Files.exists(logPath)) {
+            for (Path logPath : allLogs()) {
+                if (!Files.exists(logPath)) continue;
                 JsonNode log = m.readTree(logPath.toFile());
                 log.path("uploads").fields().forEachRemaining(e -> {
-                    List<ObjectNode> entries = new ArrayList<>();
+                    List<ObjectNode> list = uploadedPlatforms.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
                     for (JsonNode item : e.getValue()) {
-                        String p = item.isTextual() ? item.asText() : item.path("platform").asText();
-                        if (p.isEmpty()) continue;
-                        ObjectNode pu = m.createObjectNode();
-                        pu.put("platform", p);
-                        pu.put("url", item.path("url").asText(""));
-                        entries.add(pu);
+                        if (!item.isObject()) continue;
+                        ObjectNode u = m.createObjectNode();
+                        u.put("platform", item.path("platform").asText(""));
+                        u.put("url",      item.path("url").asText(""));
+                        list.add(u);
                     }
-                    uploadedPlatforms.put(e.getKey(), entries);
                 });
             }
             for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
-                Path meta = Path.of("./media/viral-reels/" + source + "/metadata.json");
-                if (!Files.exists(meta)) continue;
-                for (JsonNode v : m.readTree(meta.toFile())) {
-                    ObjectNode entry = m.createObjectNode();
+                Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
+                if (!Files.exists(metaFile)) continue;
+                JsonNode videos = m.readTree(metaFile.toFile());
+                if (!videos.isArray()) continue;
+                for (JsonNode v : videos) {
                     String file = v.path("downloadedFile").asText("");
-                    String handle = v.path("author").path("handle").asText("");
-                    String postId = v.path("postId").asText("");
-                    // Source URL: original post on its platform
-                    String sourceUrl = source.equals("bluesky")
-                        ? "https://bsky.app/profile/" + handle + "/post/" + postId
-                        : source.equals("twitch")
-                        ? "https://clips.twitch.tv/" + postId
-                        : v.path("videoUrl").asText("");
-                    entry.put("source",       source);
-                    entry.put("sourceUrl",    sourceUrl);
-                    entry.put("videoFile",    file);
-                    entry.put("downloadedAt", v.path("downloadedAt").asText(""));
-                    entry.put("title",        v.path("title").asText(""));
-                    entry.put("description",  v.path("description").asText(""));
-                    entry.put("author",       v.path("author").path("displayName").asText(handle));
-                    entry.put("likes",        v.path("engagement").path("likes").asInt(0));
-                    entry.put("reposts",      v.path("engagement").path("reposts").asInt(0));
-                    entry.put("views",        v.path("engagement").path("views").asInt(0));
-                    List<ObjectNode> plats = uploadedPlatforms.getOrDefault(file, List.of());
-                    entry.put("uploaded", !plats.isEmpty());
-                    ArrayNode platsArr = m.createArrayNode();
-                    plats.forEach(platsArr::add);
-                    entry.set("uploadedTo", platsArr);
-                    result.add(entry);
+                    if (file.isEmpty()) continue;
+                    if (!Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file))) continue;
+                    ObjectNode row = m.createObjectNode();
+                    row.put("source",       source);
+                    row.put("file",         file);
+                    row.put("title",        v.path("title").asText(""));
+                    row.put("duration",     v.path("durationSeconds").asInt(0));
+                    row.put("fileSize",     new java.io.File(AppConfig.VIRAL_REELS_DIR + "/" + source + "/" + file).length());
+                    row.put("thumbnailUrl", v.path("thumbnailUrl").asText(""));
+                    row.put("videoUrl",     v.path("videoUrl").asText(""));
+                    List<ObjectNode> up = uploadedPlatforms.getOrDefault(file, List.of());
+                    ArrayNode upArr = m.createArrayNode(); up.forEach(upArr::add);
+                    row.set("uploadedTo", upArr);
+                    result.add(row);
                 }
             }
             return m.writeValueAsString(result);
         } catch (Exception e) { return "[]"; }
     }
 
-    // ── /api/failures ─────────────────────────────────────────────────────────
+    // ── /api/failures ──────────────────────────────────────────────────────
+
     private static String failuresJson() {
         try {
-            Path p = Path.of(LOG_FILE);
-            if (!Files.exists(p)) return "[]";
-            ObjectMapper m = new ObjectMapper();
-            ArrayNode result = m.createArrayNode();
-            m.readTree(p.toFile()).path("failures").fields().forEachRemaining(e -> {
-                for (JsonNode item : e.getValue()) {
-                    ObjectNode u = m.createObjectNode();
-                    u.put("videoFile", e.getKey());
-                    u.put("platform",  item.path("platform").asText());
-                    u.put("failedAt",  item.path("failedAt").asText(""));
-                    u.put("title",     item.path("title").asText(""));
-                    u.put("error",     item.path("error").asText("unknown"));
-                    result.add(u);
-                }
-            });
-            return m.writeValueAsString(result);
+            ArrayNode result = mapper.createArrayNode();
+            Set<String> seenLogs = new HashSet<>();
+            for (Path p : allLogs()) {
+                if (!seenLogs.add(p.toString()) || !Files.exists(p)) continue;
+                JsonNode log = mapper.readTree(p.toFile());
+                log.path("failures").fields().forEachRemaining(e -> {
+                    for (JsonNode item : e.getValue()) {
+                        ObjectNode f = mapper.createObjectNode();
+                        f.put("videoFile", e.getKey());
+                        f.put("platform",  item.path("platform").asText(""));
+                        f.put("failedAt",  item.path("failedAt").asText(""));
+                        f.put("error",     item.path("error").asText(""));
+                        f.put("title",     item.path("title").asText(""));
+                        result.add(f);
+                    }
+                });
+            }
+            return mapper.writeValueAsString(result);
         } catch (Exception e) { return "[]"; }
     }
 
-    // ── /api/activity — merged uploads + failures, grouped by local date ──────
-    private static String activityJson() {
+    // ── /api/log — tail of a worker's log (stream not available; use pool size + status) ──
+
+    private static String logLines(HttpExchange ex) {
         try {
-            ObjectMapper m = new ObjectMapper();
-            Path logPath = Path.of(LOG_FILE);
+            String query = ex.getRequestURI().getQuery();
+            String workerId = "worker1";
+            if (query != null) for (String kv : query.split("&"))
+                if (kv.startsWith("worker=")) workerId = kv.substring(7);
+
+            String wid = workerId;
+            ObjectNode result = mapper.createObjectNode();
+            result.put("workerId", wid);
+            result.put("poolSize", pool.availableCount());
+            result.put("claimed",  pool.claimedCount());
+
+            // Find the worker and report its status
+            workers.stream().filter(w -> w.workerId().equals(wid)).findFirst().ifPresent(w -> {
+                result.put("status",    w.getStatus().name());
+                result.put("uploads",   w.uploadCount());
+                result.put("lastError", w.lastError());
+                result.put("lastRunAt", w.lastRunAt());
+            });
+            return mapper.writeValueAsString(result);
+        } catch (Exception e) { return "{}"; }
+    }
+
+    // ── /api/worker/{id}/recent — last 25 upload + failure events ────────
+
+    private static String recentEventsJson(String workerId) {
+        try {
+            Path logPath = Path.of("./media/upload_log_" + workerId + ".json");
             if (!Files.exists(logPath)) return "[]";
-            JsonNode log = m.readTree(logPath.toFile());
+            JsonNode log = mapper.readTree(logPath.toFile());
+            List<ObjectNode> entries = new ArrayList<>();
 
-            Map<String, List<ObjectNode>> byDate = new TreeMap<>(Comparator.reverseOrder());
-
-            // Successful uploads
             log.path("uploads").fields().forEachRemaining(e -> {
-                String file = e.getKey();
+                String videoFile = e.getKey();
                 for (JsonNode item : e.getValue()) {
                     if (!item.isObject()) continue;
-                    String at = item.path("uploadedAt").asText("");
-                    String date = localDateOf(at);
-                    ObjectNode a = m.createObjectNode();
-                    a.put("videoFile", file);
-                    a.put("platform",  item.path("platform").asText());
-                    a.put("title",     item.path("title").asText(""));
-                    a.put("status",    "success");
-                    a.put("url",       item.path("url").asText(""));
-                    a.put("at",        at);
-                    a.put("error",     "");
-                    byDate.computeIfAbsent(date, k -> new ArrayList<>()).add(a);
+                    ObjectNode u = mapper.createObjectNode();
+                    u.put("type",      "upload");
+                    u.put("videoFile", videoFile);
+                    u.put("platform",  item.path("platform").asText(""));
+                    u.put("at",        item.path("uploadedAt").asText(""));
+                    u.put("title",     item.path("title").asText(""));
+                    u.put("hashtags",  item.path("hashtags").asText(""));
+                    u.put("url",       item.path("url").asText(""));
+                    entries.add(u);
                 }
             });
 
-            // Failed uploads
             log.path("failures").fields().forEachRemaining(e -> {
-                String file = e.getKey();
+                String videoFile = e.getKey();
                 for (JsonNode item : e.getValue()) {
-                    String at = item.path("failedAt").asText("");
-                    String date = localDateOf(at);
-                    ObjectNode a = m.createObjectNode();
-                    a.put("videoFile", file);
-                    a.put("platform",  item.path("platform").asText());
-                    a.put("title",     item.path("title").asText(""));
-                    a.put("status",    "failed");
-                    a.put("url",       "");
-                    a.put("at",        at);
-                    a.put("error",     item.path("error").asText("unknown error"));
-                    byDate.computeIfAbsent(date, k -> new ArrayList<>()).add(a);
+                    ObjectNode u = mapper.createObjectNode();
+                    u.put("type",      "failure");
+                    u.put("videoFile", videoFile);
+                    u.put("platform",  item.path("platform").asText(""));
+                    u.put("at",        item.path("failedAt").asText(""));
+                    u.put("title",     item.path("title").asText(""));
+                    u.put("error",     item.path("error").asText(""));
+                    entries.add(u);
                 }
             });
 
-            ArrayNode result = m.createArrayNode();
-            byDate.forEach((date, list) -> {
-                list.sort((a, b) -> b.path("at").asText().compareTo(a.path("at").asText()));
-                ObjectNode g = m.createObjectNode();
-                g.put("date", date);
-                ArrayNode arr = m.createArrayNode(); list.forEach(arr::add);
-                g.set("items", arr);
-                result.add(g);
+            // Run events (start, skip, ok, fail, complete — written by AccountWorker)
+            for (JsonNode ev : log.path("runEvents")) {
+                ObjectNode u = mapper.createObjectNode();
+                u.put("type",     "event");
+                u.put("at",       ev.path("at").asText(""));
+                u.put("platform", ev.path("platform").asText(""));
+                u.put("message",  ev.path("message").asText(""));
+                u.put("subtype",  ev.path("type").asText(""));
+                entries.add(u);
+            }
+
+            // Rate limit events
+            log.path("rateLimits").fields().forEachRemaining(e -> {
+                JsonNode rl = e.getValue();
+                String hitAt    = rl.path("hitAt").asText("");
+                String coolUntil = rl.path("coolUntil").asText("");
+                if (!coolUntil.isEmpty()) {
+                    ObjectNode u = mapper.createObjectNode();
+                    u.put("type",      "ratelimit");
+                    u.put("platform",  e.getKey());
+                    u.put("at",        hitAt.isEmpty() ? coolUntil : hitAt);
+                    u.put("resetAt",   coolUntil);
+                    u.put("coolUntil", coolUntil);
+                    entries.add(u);
+                }
             });
-            return m.writeValueAsString(result);
+
+            entries.sort((a, b) -> b.path("at").asText("").compareTo(a.path("at").asText("")));
+            ArrayNode result = mapper.createArrayNode();
+            entries.stream().limit(100).forEach(result::add);
+            return mapper.writeValueAsString(result);
         } catch (Exception e) { return "[]"; }
     }
 
-    private static String localDateOf(String isoAt) {
-        try { return java.time.Instant.parse(isoAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString(); }
-        catch (Exception e) { return "unknown"; }
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    private static List<Path> allLogs() {
+        List<Path> logs = new ArrayList<>();
+        logs.add(Path.of("./media/upload_log.json")); // legacy
+        for (AccountWorker w : workers)
+            logs.add(Path.of("./media/upload_log_" + w.workerId() + ".json"));
+        return logs;
     }
 
-    // ── /api/log ──────────────────────────────────────────────────────────────
-    private static String logLines() {
-        try {
-            Path p = Path.of(RUN_LOG);
-            if (!Files.exists(p)) return "\"(no log yet — run the pipeline first)\"";
-            List<String> lines = Files.readAllLines(p);
-            int from = Math.max(0, lines.size() - 300);
-            return new ObjectMapper().writeValueAsString(String.join("\n", lines.subList(from, lines.size())));
-        } catch (Exception e) { return "\"\""; }
-    }
+    // ── HTML Dashboard ────────────────────────────────────────────────────
 
-    // ── Cron / Run control ────────────────────────────────────────────────────
-    private static String uid() {
-        try { return new String(new ProcessBuilder("id","-u").start().getInputStream().readAllBytes()).trim(); }
-        catch (Exception e) { return "501"; }
-    }
-
-    private static String cronStatus() {
-        try {
-            Process p = new ProcessBuilder("launchctl","list","com.generator.smartrun").start();
-            boolean running = p.waitFor() == 0;
-            return "{\"running\":" + running + "}";
-        } catch (Exception e) { return "{\"running\":false}"; }
-    }
-
-    private static void cronStart() {
-        try {
-            String plist = System.getProperty("user.home") + "/Library/LaunchAgents/com.generator.smartrun.plist";
-            new ProcessBuilder("launchctl","bootstrap","gui/"+uid(),plist).start().waitFor();
-        } catch (Exception ignored) {}
-    }
-
-    private static void cronStop() {
-        try {
-            String plist = System.getProperty("user.home") + "/Library/LaunchAgents/com.generator.smartrun.plist";
-            new ProcessBuilder("launchctl","bootout","gui/"+uid(),plist).start().waitFor();
-        } catch (Exception ignored) {}
-    }
-
-    private static String runNow(String platforms, boolean forceBudget) {
-        try {
-            Path script = Path.of("./smart_run.sh").toAbsolutePath();
-            ProcessBuilder pb = new ProcessBuilder("/bin/bash", script.toString());
-            // Force Run bypasses budget but runs as scheduled (not manual) so all videos are processed
-            // Run Now is manual — only 1 video processed
-            if (!forceBudget) pb.environment().put("FORCE", "1");
-            if (forceBudget)  pb.environment().put("FORCE_BUDGET", "1");
-            if (platforms != null && !platforms.isEmpty())
-                pb.environment().put("TARGET_PLATFORMS", java.net.URLDecoder.decode(platforms, StandardCharsets.UTF_8));
-            pb.directory(script.getParent().toFile());
-            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-            pb.redirectErrorStream(true);
-            pb.start();
-            return "{\"success\":true}";
-        } catch (Exception e) { return "{\"success\":false,\"error\":\"" + e.getMessage() + "\"}"; }
-    }
-
-    private static String stopRun() {
-        try {
-            // Kill the pipeline Java processes (specific main classes — avoids killing the dashboard)
-            new ProcessBuilder("pkill", "-TERM", "-f", "OrchestratorMain").start().waitFor();
-            new ProcessBuilder("pkill", "-TERM", "-f", "DownloadMain").start().waitFor();
-            // Kill the shell wrapper so it doesn't re-spawn
-            new ProcessBuilder("pkill", "-TERM", "-f", "smart_run.sh").start().waitFor();
-            // Remove lock file immediately so the UI reflects stopped state
-            Files.deleteIfExists(Path.of("./media/.run_lock"));
-            return "{\"success\":true}";
-        } catch (Exception e) { return "{\"success\":false,\"error\":\"" + e.getMessage() + "\"}"; }
-    }
-
-    // ── HTML ──────────────────────────────────────────────────────────────────
     private static String dashboardHtml() {
         return """
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Upload Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Generator Dashboard</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%231a1a2e'/><polygon points='35,25 35,75 75,50' fill='none' stroke='%23fff' stroke-width='6' stroke-linejoin='round'/><rect x='20' y='82' width='60' height='5' rx='2' fill='%23e94560'/></svg>">
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#c9d1d9;min-height:100vh;font-size:14px}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+       background: #0d0d1a; color: #e0e0f0; min-height: 100vh; }
 
-/* Header */
-.hdr{background:#161b22;border-bottom:1px solid #30363d;padding:12px 20px;display:flex;align-items:center;gap:12px}
-.hdr h1{font-size:16px;font-weight:700;color:#f0f6fc;flex:1}
-.hdr .ts{font-size:11px;color:#8b949e}
-.btn{background:#238636;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:500}
-.btn:hover{background:#2ea043}
-.btn-sm{background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px}
-.btn-sm:hover{background:#30363d}.btn:disabled,.btn-sm:disabled{opacity:0.45;cursor:not-allowed;pointer-events:none}
+/* ── Header ─────────────────────────────────────────────────────────── */
+header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: center;
+         gap: 12px; border-bottom: 2px solid #e94560; }
+.logo { font-size: 1.1rem; font-weight: 800; color: #fff; letter-spacing: 3px; white-space: nowrap; }
+.logo span { color: #e94560; }
+.header-stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: 0.78rem; color: #888; }
+.header-stats .hs { display: flex; flex-direction: column; align-items: center; line-height: 1.2; }
+.header-stats .hs b { font-size: 1.1rem; color: #e94560; }
+.header-stats .hs i { font-size: 0.68rem; color: #555; font-style: normal; }
+.sched-pill { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.sched-dot { width: 8px; height: 8px; border-radius: 50%; }
+.sched-dot.on  { background: #4caf50; box-shadow: 0 0 6px #4caf50; }
+.sched-dot.off { background: #555; }
+.sched-label { font-size: 0.75rem; color: #888; }
+#btn-sched { padding: 5px 12px; border-radius: 20px; border: 1px solid #e94560;
+             background: transparent; color: #e94560; cursor: pointer; font-size: 0.75rem;
+             font-weight: 600; }
+#btn-sched:hover { background: #e94560; color: #fff; }
+#btn-sched.paused { border-color: #4caf50; color: #4caf50; }
+#btn-sched.paused:hover { background: #4caf50; color: #fff; }
 
-/* Stats bar */
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:1px;background:#30363d;border-bottom:1px solid #30363d}
-.stat{background:#161b22;padding:12px 16px}
-.stat .lbl{font-size:10px;color:#8b949e;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
-.stat .val{font-size:26px;font-weight:700;color:#f0f6fc;line-height:1}
-.stat .sub{font-size:10px;color:#8b949e;margin-top:3px}
-.stat.warn .val{color:#f85149}
-.stat.ok .val{color:#3fb950}
+/* ── Tabs ────────────────────────────────────────────────────────────── */
+.tab-bar { background: #1a1a2e; padding: 0 20px; border-bottom: 1px solid #1e1e36;
+           display: flex; gap: 2px; }
+.tab { padding: 9px 16px; cursor: pointer; font-size: 0.82rem; color: #666;
+       border-bottom: 2px solid transparent; transition: color .2s; user-select: none; }
+.tab:hover { color: #aaa; }
+.tab.active { color: #e94560; border-bottom-color: #e94560; }
 
-/* Platform progress section */
-.progress-section{background:#161b22;border-bottom:1px solid #30363d;padding:12px 20px}
-.progress-section .title{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
-.platforms-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
-.plat-progress{background:#0d1117;border:1px solid #21262d;border-radius:8px;padding:10px 12px}
-.plat-over-budget{border-color:#e3b341 !important}
-.plat-exact-budget{border-color:#388bfd !important}
-.plat-hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
-.plat-name{font-size:12px;font-weight:600;text-transform:capitalize}
-.plat-count{font-size:11px;color:#8b949e}
-.bar-bg{background:#21262d;border-radius:4px;height:6px;overflow:hidden;display:flex}
-.bar-ok{height:100%;background:#3fb950;transition:width .3s}
-.bar-fail{height:100%;background:#f85149;transition:width .3s}
+/* ── Content ──────────────────────────────────────────────────────────── */
+.content { padding: 16px 20px; }
+.panel { display: none; }
+.panel.active { display: block; }
 
-/* Run status bar */
-.run-status{background:#161b22;border-bottom:1px solid #30363d;padding:8px 20px;display:flex;align-items:center;gap:16px;font-size:12px;color:#8b949e}
-.run-dot{width:8px;height:8px;border-radius:50%;background:#3fb950;display:inline-block;margin-right:6px;animation:pulse 2s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-.run-dot.idle{background:#8b949e;animation:none}
-/* Platform selector */
-.plat-select-bar{background:#0d1117;border-bottom:1px solid #21262d;padding:6px 20px;display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-height:32px}
-.psel-label{font-size:10px;color:#484f58;text-transform:uppercase;letter-spacing:.06em;flex-shrink:0;margin-right:4px}
-.psel-btn{font-size:10px;padding:2px 9px;border-radius:10px;cursor:pointer;font-weight:500;transition:all .15s;outline:none}
+/* ── Global controls bar ──────────────────────────────────────────────── */
+.ctrl-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px;
+            flex-wrap: wrap; }
+.ctrl-bar .info-pill { font-size: 0.75rem; color: #555; background: #1a1a2e;
+                       padding: 4px 10px; border-radius: 12px; }
+.divider { width: 1px; height: 22px; background: #2a2a4a; }
 
-/* Tabs */
-.tabs{background:#161b22;border-bottom:1px solid #30363d;padding:0 16px;display:flex;gap:0}
-.tab{padding:10px 16px;cursor:pointer;font-size:13px;color:#8b949e;border-bottom:2px solid transparent;transition:color .15s;user-select:none}
-.tab:hover{color:#c9d1d9}
-.tab.active{color:#f0f6fc;border-bottom-color:#388bfd}
-.tab .badge{background:#f8514933;color:#f85149;font-size:10px;padding:1px 5px;border-radius:8px;margin-left:4px;vertical-align:middle}
-.tab .badge.green{background:#23863633;color:#3fb950}
+/* ── Worker cards grid ────────────────────────────────────────────────── */
+.workers { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px; }
+.worker-card { background: #141428; border-radius: 12px; padding: 16px;
+               border: 1px solid #1e1e3a; display: flex; flex-direction: column; gap: 10px; }
+.worker-card.running { border-color: #2a4a2a; }
+.worker-card.error   { border-color: #4a1a1a; }
 
-/* Layout */
-.layout{display:flex;height:calc(100vh - 218px);overflow:hidden}
-.sidebar{width:175px;flex-shrink:0;background:#161b22;border-right:1px solid #30363d;padding:12px 8px;overflow-y:auto;display:flex;flex-direction:column;gap:2px}
-.stitle{font-size:10px;color:#8b949e;text-transform:uppercase;letter-spacing:.08em;padding:0 8px;margin-bottom:6px}
-.fbtn{display:flex;align-items:center;gap:7px;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;user-select:none;border:1px solid transparent;transition:background .1s}
-.fbtn:hover{background:#21262d}
-.fbtn.active{background:#21262d;border-color:#388bfd44}
-.fdot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
-.fcnt{margin-left:auto;font-size:10px;color:#8b949e;background:#0d1117;padding:1px 5px;border-radius:8px}
+.wh { display: flex; align-items: center; gap: 8px; }
+.thread-icon { width: 32px; height: 32px; border-radius: 8px; background: #1e1e40;
+               display: flex; align-items: center; justify-content: center;
+               font-size: 1rem; flex-shrink: 0; }
+.thread-title { font-size: 0.95rem; font-weight: 700; }
+.thread-id    { font-size: 0.7rem; color: #555; }
+.badge { font-size: 0.68rem; padding: 2px 7px; border-radius: 8px; font-weight: 700;
+         letter-spacing: .5px; margin-left: auto; flex-shrink: 0; }
+.badge.IDLE     { background: #0e2a0e; color: #4caf50; }
+.badge.RUNNING  { background: #0e2a0e; color: #8bc34a; animation: pulse 1.2s infinite; }
+.badge.STOPPING { background: #2a1a00; color: #ff9800; }
+.badge.ERROR    { background: #2a0a0a; color: #ef5350; }
+.badge.DISABLED { background: #1a1a1a; color: #444; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
 
-/* Main content */
-.main{flex:1;overflow-y:auto;padding:20px}
+/* ── Platform bars ────────────────────────────────────────────────────── */
+.plat-section { display: flex; flex-direction: column; gap: 4px; }
+.plat-row { display: flex; align-items: center; gap: 6px; }
+.plat-ico  { width: 20px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.plat-name { font-size: 0.72rem; color: #666; width: 96px; flex-shrink: 0; }
+.bar-track { flex: 1; height: 6px; background: #1e1e40; border-radius: 3px; overflow: hidden; }
+.bar-fill  { height: 100%; border-radius: 3px; transition: width .4s; background: #e94560; }
+.bar-fill.full { background: #333 !important; }
+.bar-n { font-size: 0.68rem; color: #555; width: 28px; text-align: right; flex-shrink: 0; }
 
-/* Day group */
-.day-group{margin-bottom:28px}
-.day-hdr{display:flex;align-items:center;gap:10px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #21262d}
-.day-date{font-size:14px;font-weight:600;color:#f0f6fc}
-.day-cnt{font-size:11px;color:#8b949e;background:#21262d;padding:2px 8px;border-radius:10px}
-.day-plats{display:flex;gap:4px;margin-left:auto;flex-wrap:wrap}
-.day-plat-badge{font-size:10px;padding:2px 7px;border-radius:10px;font-weight:500}
+/* ── Worker meta ──────────────────────────────────────────────────────── */
+.wmeta { font-size: 0.72rem; color: #555; display: flex; flex-direction: column; gap: 2px; }
+.wmeta .mrow { display: flex; align-items: center; gap: 5px; }
+.wmeta .mrow .mi { font-size: 0.75rem; }
+.wmeta .err { color: #ef5350; }
+.next-run { font-size: 0.72rem; color: #4caf50; }
 
-/* Cards */
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:12px 14px;transition:border-color .15s}
-.card:hover{border-color:#484f58}
-.card.fail-card{border-left:3px solid #f85149}
-.card-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:12px;text-transform:uppercase;letter-spacing:.03em}
-.ctime{font-size:11px;color:#8b949e}
-.ctitle{font-size:13px;font-weight:600;color:#f0f6fc;margin-bottom:5px;line-height:1.4}
-.cdesc{font-size:11px;color:#8b949e;line-height:1.5;margin-bottom:6px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.ctags{font-size:11px;color:#388bfd;margin-bottom:8px}
-.cerr{font-size:11px;color:#f85149;background:#f8514910;padding:5px 8px;border-radius:5px;margin-bottom:8px;line-height:1.4;word-break:break-word}
-.cfooter{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px}
-.cfile{font-size:10px;color:#484f58;font-family:monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
-.clink{font-size:11px;color:#388bfd;border:1px solid #388bfd44;padding:3px 8px;border-radius:5px;flex-shrink:0;text-decoration:none}
-.clink:hover{background:#388bfd22}
-.ceng{font-size:11px;color:#8b949e;display:flex;gap:8px;margin-top:4px;margin-bottom:6px}
-.uploaded-plats{display:flex;gap:3px;flex-wrap:wrap;margin-top:5px}
-.uplat{font-size:10px;padding:1px 6px;border-radius:8px}
+/* ── Log area ────────────────────────────────────────────────────────── */
+.log-area { background: #0a0a18; border-radius: 6px; padding: 8px 10px;
+            font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.68rem;
+            color: #556; height: 80px; overflow-y: auto; line-height: 1.5;
+            border: 1px solid #1a1a30; }
+.log-area .lok  { color: #4caf50; }
+.log-area .lerr { color: #ef5350; }
+.log-area .lwrn { color: #ff9800; }
 
-/* Timeline (Today tab) */
-.timeline{position:relative;padding-left:20px}
-.tl-item{position:relative;margin-bottom:14px;padding-left:16px;border-left:2px solid #21262d}
-.tl-item:last-child{border-left-color:transparent}
-.tl-dot{position:absolute;left:-5px;top:4px;width:8px;height:8px;border-radius:50%;border:2px solid #0d1117}
+/* ── Worker buttons ───────────────────────────────────────────────────── */
+.wbtns { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn { padding: 5px 12px; border-radius: 6px; border: none; cursor: pointer;
+       font-size: 0.75rem; font-weight: 600; transition: opacity .15s; }
+.btn:hover { opacity: .82; }
+.btn-run     { background: #e94560; color: #fff; }
+.btn-force   { background: #e65c00; color: #fff; }
+.btn-stop         { background: #1e1e3a; color: #888; border: 1px solid #2a2a4a; }
+.btn-stop-active  { background: #3a1a1a; color: #ef5350; border: 1px solid #ef5350; }
+.btn:disabled     { opacity: 0.35; cursor: not-allowed; }
+.btn-all     { background: #1a3050; color: #64b5f6; }
+.btn-sched   { background: transparent; border: 1px solid #e94560; color: #e94560; }
+/* ── Toggle switch ───────────────────────────────────────────────────── */
+.toggle { position: relative; display: inline-block; width: 38px; height: 22px;
+          flex-shrink: 0; margin-left: auto; }
+.toggle input { opacity: 0; width: 0; height: 0; }
+.toggle-slider { position: absolute; cursor: pointer; inset: 0; background: #2a2a4a;
+                 border-radius: 22px; transition: background .25s; }
+.toggle-slider:before { content: ''; position: absolute; width: 16px; height: 16px;
+                         left: 3px; top: 3px; background: #555; border-radius: 50%;
+                         transition: transform .25s, background .25s; }
+.toggle input:checked + .toggle-slider { background: #4caf50; }
+.toggle input:checked + .toggle-slider:before { transform: translateX(16px); background: #fff; }
 
-/* Log */
-.log-wrap{background:#010409;border:1px solid #21262d;border-radius:8px;padding:14px;height:calc(100vh - 250px);overflow-y:auto;font-family:'SFMono-Regular',Consolas,monospace;font-size:11px;line-height:1.65;color:#8b949e;white-space:pre-wrap;word-break:break-all}
-.log-hdr{display:flex;align-items:center;gap:8px;margin-bottom:10px}
-.log-search{background:#21262d;border:1px solid #30363d;color:#c9d1d9;padding:5px 10px;border-radius:5px;font-size:12px;width:220px;outline:none}
-.log-search:focus{border-color:#388bfd}
-span.ok{color:#3fb950}
-span.fail-line{color:#f85149}
-span.sep{color:#388bfd}
-span.warn{color:#e3b341}
-span.dim{color:#484f58}
+/* ── Disabled card ───────────────────────────────────────────────────── */
+.worker-card.disabled-card { border-color: #1a1a2e !important; }
+.worker-card.disabled-card .plat-section,
+.worker-card.disabled-card .wmeta,
+.worker-card.disabled-card .wbtns,
+.worker-card.disabled-card .badge,
+.worker-card.disabled-card .thread-icon,
+.worker-card.disabled-card .thread-title,
+.worker-card.disabled-card .thread-id { opacity: 0.3; filter: grayscale(0.8); }
 
-/* History rows */
-.history-row{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px;margin-bottom:8px;transition:border-color .15s}
-.history-row:hover{border-color:#484f58}
-.history-meta{display:flex;align-items:center;gap:8px;margin-bottom:5px}
-.history-fname{font-family:monospace;font-size:10px;color:#484f58;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
-.history-ts{font-size:10px;color:#8b949e;margin-left:auto;flex-shrink:0}
-.history-title{font-size:13px;font-weight:600;color:#f0f6fc;margin-bottom:7px;line-height:1.4}
-.history-plats{display:flex;gap:5px;flex-wrap:wrap}
-.plat-upload-badge{font-size:10px;padding:3px 9px;border-radius:10px;font-weight:500;text-decoration:none;display:inline-flex;align-items:center;gap:3px;transition:opacity .15s}
-.plat-upload-badge:hover{opacity:.75}
+/* ── Tables ────────────────────────────────────────────────────────────── */
+table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+th { background: #141428; padding: 7px 10px; text-align: left; color: #555;
+     border-bottom: 1px solid #1e1e36; font-weight: 600; }
+td { padding: 7px 10px; border-bottom: 1px solid #111124; vertical-align: top; }
+tr:hover td { background: #111122; }
+.url-link { color: #64b5f6; text-decoration: none; word-break: break-all; }
+.url-link:hover { text-decoration: underline; }
+.thumb { width: 80px; height: 45px; object-fit: cover; border-radius: 5px;
+         display: block; cursor: pointer; transition: opacity .15s; }
+.thumb:hover { opacity: .8; }
+.thumb-ph { width: 80px; height: 45px; background: #141428; border-radius: 5px;
+            display: flex; align-items: center; justify-content: center; }
+.plat-tag { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px;
+            border-radius: 8px; font-size: 0.68rem; background: #1a2a40; color: #90caf9;
+            margin: 1px 1px; }
+.date-hdr { background: #0d0d1e; color: #444; padding: 5px 10px;
+            font-size: 0.7rem; font-weight: 700; letter-spacing: 1px; }
+.fail-row td { background: #130808; }
 
-/* 3-column layout */
-.history-cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;align-items:start}
-@media(max-width:900px){.history-cols{grid-template-columns:1fr 1fr}}
-@media(max-width:600px){.history-cols{grid-template-columns:1fr}}
-.history-col-hdr{font-size:10px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid #21262d}
+/* ── Pool stats ─────────────────────────────────────────────────────── */
+.pool-row { display: flex; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.pstat { background: #141428; border-radius: 8px; padding: 10px 16px; flex: 1;
+         min-width: 100px; text-align: center; }
+.pstat b { display: block; font-size: 1.4rem; color: #e94560; }
+.pstat s { font-size: 0.72rem; color: #555; font-style: normal; text-decoration: none; }
 
-/* Date filter chips */
-.date-filter{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}
-.date-chip{font-size:11px;padding:2px 9px;border-radius:10px;background:#21262d;color:#8b949e;cursor:pointer;border:1px solid #30363d;transition:all .15s}
-.date-chip:hover{border-color:#484f58;color:#c9d1d9}
-.date-chip.active{background:#388bfd22;border-color:#388bfd;color:#79c0ff}
-
-/* Empty */
-.empty{text-align:center;padding:60px 20px;color:#8b949e}
-.empty h2{font-size:15px;font-weight:600;margin-bottom:6px;color:#c9d1d9}
-
-::-webkit-scrollbar{width:5px}
-::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
+/* ── Shared log section ──────────────────────────────────────────────── */
+.log-section { margin-top: 16px; background: #0a0a18; border-radius: 10px;
+               border: 1px solid #1a1a30; overflow: hidden; }
+.log-tab-bar { display: flex; background: #111120; border-bottom: 1px solid #1a1a30;
+               padding: 0 8px; gap: 2px; flex-wrap: wrap; }
+.log-tab { padding: 7px 14px; cursor: pointer; font-size: 0.78rem; color: #555;
+           border-bottom: 2px solid transparent; user-select: none; transition: color .2s; white-space: nowrap; }
+.log-tab:hover { color: #aaa; }
+.log-tab.active { color: #e94560; border-bottom-color: #e94560; }
+.log-pane { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.7rem;
+            color: #556; padding: 10px 14px; height: 280px; overflow-y: auto; line-height: 1.6; }
+.log-pane .lok  { color: #4caf50; }
+.log-pane .lerr { color: #ef5350; }
+.log-pane .lwrn { color: #ff9800; }
+.log-link { color: #64b5f6; text-decoration: none; }
+.log-link:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
-
-<div class="hdr">
-  <h1>📊 Upload Dashboard</h1>
-  <span class="ts" id="ts"></span>
-  <button class="btn" onclick="refreshAll()">↻ Refresh</button>
-</div>
-
-<div class="stats">
-  <div class="stat"><div class="lbl">Today</div><div class="val" id="sToday">—</div><div class="sub">uploads</div></div>
-  <div class="stat"><div class="lbl">This Week</div><div class="val" id="sWeek">—</div><div class="sub">uploads</div></div>
-  <div class="stat"><div class="lbl">All Time</div><div class="val" id="sAll">—</div><div class="sub">uploads</div></div>
-  <div class="stat warn"><div class="lbl">Failures</div><div class="val" id="sFail">—</div><div class="sub">total</div></div>
-  <div class="stat"><div class="lbl">Runs Today</div><div class="val" id="sRuns">—</div><div class="sub" id="sRunsSub">of 3</div></div>
-  <div class="stat"><div class="lbl">Next Run</div><div class="val" id="sNext" style="font-size:18px">—</div><div class="sub" id="sNextLbl">scheduled</div></div>
-</div>
-
-<div class="progress-section">
-  <div class="title">Daily Platform Budget</div>
-  <div id="platformProgress"></div>
-</div>
-
-<div class="run-status">
-  <span class="run-dot idle" id="runDot"></span>
-  <span id="runStatus">Loading...</span>
-  <div style="margin-left:auto;display:flex;align-items:center;gap:8px">
-    <span id="cronBadge" style="font-size:11px;padding:3px 10px;border-radius:10px;font-weight:600">checking...</span>
-    <button class="btn-sm" id="cronToggle" onclick="toggleCron()">...</button>
-    <button class="btn" style="background:#238636;padding:6px 14px;font-size:12px" onclick="triggerRunNow(false)" id="runNowBtn">▶ Run Now</button>
-    <button class="btn" style="background:#9a3d0c;padding:6px 14px;font-size:12px;border:1px solid #e3b34155" onclick="triggerRunNow(true)" id="forceRunBtn" title="Ignore daily budget limits">⚡ Force Run</button>
-    <button class="btn" style="background:#da3633;padding:6px 14px;font-size:12px" onclick="stopRun()" id="stopRunBtn" title="Kill the current run" disabled>■ Stop</button>
+<header>
+  <div class="logo">▶ GENE<span>RATOR</span></div>
+  <div class="header-stats">
+    <div class="hs"><b id="hs-today">-</b><i>today</i></div>
+    <div class="hs"><b id="hs-week">-</b><i>this week</i></div>
+    <div class="hs"><b id="hs-all">-</b><i>all-time</i></div>
+    <div class="hs"><b id="hs-fail">-</b><i>failures</i></div>
+    <div class="hs"><b id="hs-dl">-</b><i>downloads</i></div>
+    <div class="hs"><b id="hs-pool">-</b><i>pool</i></div>
+    <div class="hs"><b id="hs-active">-</b><i>active</i></div>
   </div>
-</div>
-<div class="plat-select-bar" id="platSelectBar"></div>
+  <div class="sched-pill">
+    <div class="sched-dot on" id="sched-dot"></div>
+    <span class="sched-label" id="sched-label">Scheduler: ON</span>
+    <button id="btn-sched" onclick="toggleScheduler()">Pause</button>
+  </div>
+</header>
 
-<div class="tabs">
-  <div class="tab active" onclick="switchTab('today',this)">Today</div>
-  <div class="tab" onclick="switchTab('uploads',this)" id="tabUploads">Uploads</div>
-  <div class="tab" onclick="switchTab('downloads',this)">Downloads</div>
-  <div class="tab" onclick="switchTab('failures',this)" id="tabFailures">Failures</div>
-  <div class="tab" onclick="switchTab('history',this)">History</div>
-  <div class="tab" onclick="switchTab('log',this)">Log</div>
+<div class="tab-bar">
+  <div class="tab active" data-tab="workers"   onclick="switchTab('workers')">🖥 Threads</div>
+  <div class="tab"        data-tab="uploads"   onclick="switchTab('uploads')">⬆ Uploads</div>
+  <div class="tab"        data-tab="downloads" onclick="switchTab('downloads')">📦 Pool</div>
+  <div class="tab"        data-tab="history"   onclick="switchTab('history')">📜 History</div>
+  <div class="tab"        data-tab="failures"  onclick="switchTab('failures')">⚠️ Failures</div>
 </div>
 
-<div class="layout">
-  <div class="sidebar" id="sidebar"></div>
-  <div class="main" id="main"><div class="empty"><p>Loading...</p></div></div>
+<div class="content">
+
+  <!-- Threads tab -->
+  <div class="panel active" id="tab-workers">
+    <div class="ctrl-bar">
+      <button class="btn btn-all"  onclick="runAll()">▶ Run All Threads</button>
+      <button class="btn btn-stop" onclick="stopAll()">⏹ Stop All</button>
+      <div class="divider"></div>
+      <span class="info-pill" id="pool-pill">Pool: loading…</span>
+      <span class="info-pill" id="sched-next-pill"></span>
+    </div>
+    <div class="workers" id="workers-grid"></div>
+    <div class="log-section" id="log-section" style="display:none">
+      <div class="log-tab-bar" id="log-tab-bar"></div>
+      <div class="log-pane" id="log-pane"></div>
+    </div>
+  </div>
+
+  <!-- Uploads tab -->
+  <div class="panel" id="tab-uploads">
+    <table><thead><tr><th></th><th>Platform</th><th>Title</th><th>Time</th></tr></thead>
+    <tbody id="uploads-body"></tbody></table>
+  </div>
+
+  <!-- Pool tab -->
+  <div class="panel" id="tab-downloads">
+    <div class="pool-row">
+      <div class="pstat"><b id="pool-total">-</b><s>total</s></div>
+      <div class="pstat"><b id="pool-fresh">-</b><s>not uploaded</s></div>
+      <div class="pstat"><b id="pool-partial">-</b><s>partial</s></div>
+      <div class="pstat"><b id="pool-done">-</b><s>fully uploaded</s></div>
+    </div>
+    <table><thead><tr><th></th><th>Source</th><th>Title</th><th>⏱</th><th>Size</th><th>Uploaded to</th></tr></thead>
+    <tbody id="pool-body"></tbody></table>
+  </div>
+
+  <!-- History tab -->
+  <div class="panel" id="tab-history">
+    <table><thead><tr><th></th><th>Title</th><th>Hashtags</th><th>Platforms</th><th>Last upload</th></tr></thead>
+    <tbody id="hist-body"></tbody></table>
+  </div>
+
+  <!-- Failures tab -->
+  <div class="panel" id="tab-failures">
+    <table><thead><tr><th>File</th><th>Platform</th><th>Title</th><th>Error</th><th>Failed at</th></tr></thead>
+    <tbody id="fail-body"></tbody></table>
+  </div>
 </div>
 
 <script>
-const PC={'youtube-short':{bg:'#e3b34120',text:'#e3b341',dot:'#e3b341',domain:'youtube.com'},'youtube-video':{bg:'#ff630020',text:'#ff9966',dot:'#ff6300',domain:'youtube.com'},'instagram-reel':{bg:'#e1306c20',text:'#f48fb1',dot:'#e1306c',domain:'instagram.com'},'facebook-reel':{bg:'#1877f220',text:'#6ea8fe',dot:'#1877f2',domain:'facebook.com'},'facebook-video':{bg:'#2d6fd418',text:'#8db8f5',dot:'#2d6fd4',domain:'facebook.com'},dailymotion:{bg:'#4a80d420',text:'#7eb2ff',dot:'#4a80d4',domain:'dailymotion.com'}};
-function pc(p){return PC[p.toLowerCase()]||{bg:'#8b949e20',text:'#c9d1d9',dot:'#8b949e',domain:''};}
-function platIcon(p){const c=PC[p.toLowerCase()];if(!c||!c.domain)return'';return`<img src="https://www.google.com/s2/favicons?domain=${c.domain}&sz=16" width="13" height="13" style="border-radius:2px;vertical-align:middle;margin-right:4px;position:relative;top:-1px" onerror="this.style.display='none'">`;}
-let D={uploads:[],history:[],downloads:[],failures:[],activity:[],stats:{}};
-let activeTab='today';
-let activeFilter=null;
-let activeDateFilter=null;
-let cronRunning=false;
+// Platform display config: [favicon-url, css-class, short label]
+const FAVICON = 'https://www.google.com/s2/favicons?sz=16&domain=';
+const PLAT = {
+  'youtube-short':  [FAVICON+'youtube.com',     'yt', 'YT Short'],
+  'youtube-video':  [FAVICON+'youtube.com',     'yt', 'YT Video'],
+  'instagram-reel': [FAVICON+'instagram.com',   'ig', 'IG Reel'],
+  'facebook-reel':  [FAVICON+'facebook.com',    'fb', 'FB Reel'],
+  'facebook-video': [FAVICON+'facebook.com',    'fb', 'FB Video'],
+  'dailymotion':    [FAVICON+'dailymotion.com', 'dm', 'Dailymotion'],
+  // 'snapchat':    [FAVICON+'snapchat.com',    'sc', 'Snapchat'],  // disabled
+};
+const PLAT_KEYS = Object.keys(PLAT);
 
-function esc(s){if(!s)return'';return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function fmtTime(iso){if(!iso)return'';try{return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch{return '';}}
-function fmtDateTime(iso){if(!iso)return'';try{const d=new Date(iso);return d.toLocaleDateString([],{month:'short',day:'numeric'})+' '+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch{return '';}}
-function fmtDate(d){if(!d||d==='unknown')return'Unknown';try{const dt=new Date(d+'T12:00:00');const t=new Date();t.setHours(0,0,0,0);const y=new Date(t);y.setDate(y.getDate()-1);if(dt>=t)return'Today';if(dt>=y)return'Yesterday';return dt.toLocaleDateString([],{weekday:'long',month:'short',day:'numeric'});}catch{return d;}}
-function tags(h,n){if(!h)return'';return h.trim().split(/\\s+/).filter(Boolean).slice(0,n).join(' ');}
-function fmtCountdown(ts){if(!ts)return'—';const diff=ts*1000-Date.now();if(diff<=0)return'soon';const h=Math.floor(diff/3600000);const m=Math.floor((diff%3600000)/60000);return h>0?h+'h '+m+'m':m+'m';}
+// Thread icons rotation
+const THREAD_ICONS = ['🔵','🟣','🟡','🟠','🔴','⚫'];
 
-async function updateCronStatus(){
-  const r=await fetch('/api/cron/status').then(r=>r.json()).catch(()=>({running:false}));
-  cronRunning=r.running;
-  const badge=document.getElementById('cronBadge');
-  const toggle=document.getElementById('cronToggle');
-  if(r.running){
-    badge.textContent='● Scheduler ON';badge.style.background='#23863633';badge.style.color='#3fb950';
-    toggle.textContent='Stop Scheduler';toggle.style.cssText='background:#da3633;color:#fff;border:none;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px';toggle.onclick=stopCron;
-  } else {
-    badge.textContent='○ Scheduler OFF';badge.style.background='#8b949e22';badge.style.color='#8b949e';
-    toggle.textContent='Start Scheduler';toggle.style.cssText='background:#238636;color:#fff;border:none;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:11px';toggle.onclick=startCron;
-  }
-  setManualRunsDisabled(r.running);
+let schedulerPaused = false;
+let activeLogTab = null;
+// Per-worker log lines (in-memory, populated from status)
+const workerLogs = {};
+// Cached recent events from server, updated each refresh
+const recentEventsCache = {};
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'uploads')   loadUploads();
+  if (name === 'downloads') loadPool();
+  if (name === 'history')   loadHistory();
+  if (name === 'failures')  loadFailures();
 }
 
-async function toggleCron(){}
-async function startCron(){
-  document.getElementById('cronToggle').textContent='Starting...';
-  await fetch('/api/cron/start',{method:'POST'});
-  await updateCronStatus();
-}
-async function stopCron(){
-  document.getElementById('cronToggle').textContent='Stopping...';
-  await fetch('/api/cron/stop',{method:'POST'});
-  await updateCronStatus();
-}
-let selectedPlatforms=new Set();
-
-function initPlatformSelect(){
-  const bar=document.getElementById('platSelectBar');
-  if(!bar) return;
-  const plats=Object.keys(PC);
-  const btns=plats.map(p=>{
-    const c=pc(p);
-    return`<button class="psel-btn" id="psel-${p}" onclick="togglePlatSel('${p}')"
-      style="background:transparent;color:${c.text};border:1px solid ${c.dot}44"
-    >${platIcon(p)}${p}</button>`;
-  }).join('');
-  bar.innerHTML=`<span class="psel-label">Force push to:</span>${btns}<span style="font-size:10px;color:#484f58;margin-left:6px" id="pselHint">select platforms to prioritise in Run Now</span>`;
+async function api(path) {
+  try { const r = await fetch(path); return await r.json(); }
+  catch(e) { return null; }
 }
 
-function togglePlatSel(p){
-  const btn=document.getElementById('psel-'+p);
-  const c=pc(p);
-  if(selectedPlatforms.has(p)){
-    selectedPlatforms.delete(p);
-    if(btn){btn.style.background='transparent';btn.style.borderColor=c.dot+'44';}
-  } else {
-    selectedPlatforms.add(p);
-    if(btn){btn.style.background=c.bg;btn.style.borderColor=c.dot;}
-  }
-  const hint=document.getElementById('pselHint');
-  if(hint) hint.textContent=selectedPlatforms.size>0?`${selectedPlatforms.size} platform${selectedPlatforms.size>1?'s':''} selected — Run Now will prioritise ${[...selectedPlatforms].join(', ')}`:'select platforms to prioritise in Run Now';
+// ── Scheduler toggle ──────────────────────────────────────────────────
+async function toggleScheduler() {
+  const s = schedulerPaused ? await api('/api/scheduler/resume') : await api('/api/scheduler/pause');
+  if (s) updateSchedUI(s.paused);
+}
+function updateSchedUI(paused) {
+  schedulerPaused = paused;
+  const dot = document.getElementById('sched-dot');
+  const lbl = document.getElementById('sched-label');
+  const btn = document.getElementById('btn-sched');
+  dot.className = 'sched-dot ' + (paused ? 'off' : 'on');
+  lbl.textContent = 'Scheduler: ' + (paused ? 'PAUSED' : 'ON');
+  btn.textContent = paused ? 'Resume' : 'Pause';
+  btn.className   = paused ? 'paused' : '';
+  btn.id = 'btn-sched';
 }
 
-function setManualRunsDisabled(disabled){
-  // Only disable Run Now when scheduler is ON — Force Run is always available
-  const el=document.getElementById('runNowBtn');if(el)el.disabled=disabled;
-  document.querySelectorAll('.psel-btn').forEach(b=>b.disabled=disabled);
-}
-function setRunControlsDisabled(disabled){
-  const ids=['runNowBtn','forceRunBtn','cronToggle'];
-  ids.forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=disabled;});
-  document.querySelectorAll('.psel-btn').forEach(b=>b.disabled=disabled);
-  // When re-enabling after a run: keep Run Now/Force Run disabled if scheduler is still on
-  if(!disabled) setManualRunsDisabled(cronRunning);
-}
-
-async function stopRun(){
-  const btn=document.getElementById('stopRunBtn');
-  if(btn){btn.textContent='Stopping...';btn.disabled=true;}
-  await fetch('/api/run/stop',{method:'POST'});
-  setTimeout(refreshAll,1500);
+// ── Stats ─────────────────────────────────────────────────────────────
+async function loadStats() {
+  const s = await api('/api/stats');
+  if (!s) return;
+  set('hs-today',  s.totalToday     || 0);
+  set('hs-week',   s.totalWeek      || 0);
+  set('hs-all',    s.totalAll       || 0);
+  set('hs-fail',   s.failures       || 0);
+  set('hs-dl',     s.totalDownloads || 0);
+  set('hs-active', (s.activeWorkers||0) + '/' + (s.workerCount||0));
+  // pool pill updated from workers
 }
 
-async function triggerRunNow(force=false){
-  setRunControlsDisabled(true);
-  const btn=document.getElementById(force?'forceRunBtn':'runNowBtn');
-  if(btn) btn.textContent=force?'⚡ Force Run in progress...':'▶ Running...';
-  const plats=[...selectedPlatforms].join(',');
-  let url='/api/run';
-  const params=[];
-  if(plats) params.push('platforms='+encodeURIComponent(plats));
-  if(force) params.push('force_budget=1');
-  if(params.length) url+='?'+params.join('&');
-  await fetch(url,{method:'POST'});
-  switchTab('log',document.querySelector('.tab:last-child'));
-  renderLog();
-  setTimeout(refreshAll,5000);
-}
-
-async function refreshAll(){
-  const[up,hi,dl,fa,ac,st]=await Promise.all([
-    fetch('/api/uploads').then(r=>r.json()).catch(()=>[]),
-    fetch('/api/history').then(r=>r.json()).catch(()=>[]),
-    fetch('/api/downloads').then(r=>r.json()).catch(()=>[]),
-    fetch('/api/failures').then(r=>r.json()).catch(()=>[]),
-    fetch('/api/activity').then(r=>r.json()).catch(()=>[]),
-    fetch('/api/stats').then(r=>r.json()).catch(()=>({}))
+// ── Workers / Threads ─────────────────────────────────────────────────
+async function loadWorkers() {
+  const tabForFetch = activeLogTab || 'worker1';
+  const [ws, sched, log, recentEvents] = await Promise.all([
+    api('/api/workers'),
+    api('/api/scheduler/status'),
+    api('/api/log?worker=worker1'),
+    api('/api/worker/' + tabForFetch + '/recent'),
   ]);
-  D={uploads:up,history:hi,downloads:dl,failures:fa,activity:ac,stats:st};
-  document.getElementById('ts').textContent='Updated '+new Date().toLocaleTimeString();
-  updateStats();
-  updateProgress();
-  updateRunStatus();
-  render();
-}
+  if (!ws) return;
+  window._lastWorkers = ws;
+  if (recentEvents) recentEventsCache[tabForFetch] = recentEvents;
 
-function updateStats(){
-  const s=D.stats;
-  document.getElementById('sToday').textContent=s.totalToday??'—';
-  document.getElementById('sWeek').textContent=s.totalWeek??'—';
-  document.getElementById('sAll').textContent=s.totalAll??'—';
-  document.getElementById('sFail').textContent=s.failures??'—';
-  document.getElementById('sRuns').textContent=(s.runsToday??'—');
-  document.getElementById('sNext').textContent=cronRunning&&s.nextRunTs?fmtCountdown(s.nextRunTs):'—';
-  document.getElementById('sNextLbl').textContent=cronRunning?'next run':'scheduler';
-  // failure badge on Failures tab
-  const tabFail=document.getElementById('tabFailures');
-  if(tabFail) tabFail.innerHTML='Failures'+(s.failures>0?` <span class="badge">${s.failures}</span>`:'');
-}
+  if (sched) updateSchedUI(sched.paused);
 
-function updateProgress(){
-  const limits=D.stats.limits||{};
-  const counts=D.stats.todayCounts||{};
-  const fails=D.stats.todayFailCounts||{};
-  const sequence=D.stats.todaySequence||{};
-
-  const shortPlats=['youtube-short','instagram-reel','facebook-reel'];
-  const vidPlats=['youtube-video','facebook-video','dailymotion'];
-
-  function platCard(p){
-    const lim=limits[p]||1;
-    const ok=counts[p]||0;
-    const bad=fails[p]||0;
-    const over=ok>lim;
-    const exact=ok===lim;
-    const c=pc(p);
-    const successColor=over?'#e3b341':exact?'#388bfd':'#3fb950';
-    const cardStyle=bad>0?'border-color:#f8514933':'';
-    const cardClass='plat-progress'+(over?' plat-over-budget':exact?' plat-exact-budget':'');
-    const label=bad>0?`${ok}✓ ${bad}✗ /${lim}`:ok>0?`${ok}/${lim}`:`0/${lim}`;
-    const labelColor=over?'#e3b341':exact?'#388bfd':bad>0?'#f85149':'#8b949e';
-    // Build per-slot bar: sequence slots + empty slots up to lim (+ overflow slots)
-    const seq=sequence[p]||[];
-    const totalSlots=Math.max(lim,seq.length);
-    const slotHtml=Array.from({length:totalSlots},(_,i)=>{
-      const s=seq[i];
-      const bg=!s?'#21262d':s==='fail'?'#f85149':i>=lim?'#b08800':successColor;
-      return`<div style="flex:1;height:100%;background:${bg};border-radius:2px;transition:background .3s"></div>`;
-    }).join('<div style="width:2px;flex-shrink:0"></div>');
-    return`<div class="${cardClass}" style="${cardStyle}">
-  <div class="plat-hdr"><span class="plat-name"><a href="https://${c.domain}" target="_blank" style="color:${c.text};text-decoration:none">${platIcon(p)}${p}</a></span><span class="plat-count" style="color:${labelColor}">${label}</span></div>
-  <div class="bar-bg" style="padding:1px;gap:0">${slotHtml}</div>
-</div>`;
+  // Pool pill
+  if (log) {
+    set('hs-pool', log.poolSize || 0);
+    document.getElementById('pool-pill').textContent =
+      `🎬 Pool: ${log.poolSize||0} available · ${log.claimed||0} claimed`;
   }
 
-  const shortHtml=shortPlats.filter(p=>p in limits).map(platCard).join('');
-  const vidHtml=vidPlats.filter(p=>p in limits).map(platCard).join('');
-
-  document.getElementById('platformProgress').innerHTML=`
-<div style="margin-bottom:10px">
-  <div style="font-size:10px;color:#e3b341;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-weight:600">&#9889; Short Form &middot; Reels</div>
-  <div class="platforms-grid">${shortHtml}</div>
-</div>
-<div>
-  <div style="font-size:10px;color:#79c0ff;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px;font-weight:600">&#9654; Long Form &middot; Videos</div>
-  <div class="platforms-grid">${vidHtml}</div>
-</div>`;
-}
-
-function updateRunStatus(){
-  const s=D.stats;
-  const dot=document.getElementById('runDot');
-  const status=document.getElementById('runStatus');
-
-  const stopBtn=document.getElementById('stopRunBtn');
-  // Active run — disable all controls while running, enable Stop button
-  if(s.runState&&s.runState.startsWith('running')){
-    dot.className='run-dot';
-    const type=s.runState==='running-manual'?'Manual':s.runState==='running-force'?'Force':'Scheduled';
-    const color=s.runState==='running-force'?'#e3b341':'#3fb950';
-    status.innerHTML=`<strong style="color:${color}">▶ ${type} run in progress…</strong>`;
-    setRunControlsDisabled(true);
-    if(stopBtn){stopBtn.textContent='■ Stop';stopBtn.disabled=false;}
-    return;
-  }
-  // Run finished — disable Stop, restore button labels
-  if(stopBtn) stopBtn.disabled=true;
-  const runNow=document.getElementById('runNowBtn');
-  const forceRun=document.getElementById('forceRunBtn');
-  if(runNow)  runNow.textContent='▶ Run Now';
-  if(forceRun)forceRun.textContent='⚡ Force Run';
-  setRunControlsDisabled(false);
-
-  // All budgets full?
-  const limits=s.limits||{};
-  const counts=s.todayCounts||{};
-  const allFull=Object.keys(limits).length>0&&Object.keys(limits).every(p=>(counts[p]||0)>=limits[p]);
-  if(allFull){
-    dot.className='run-dot idle';
-    status.innerHTML=`<span style="color:#e3b341">✓ All platform budgets filled for today — next fresh batch tomorrow</span>`;
-    return;
+  // Next scheduled fire across all workers
+  if (sched && sched.nextRuns) {
+    const soonest = sched.nextRuns.reduce((min, r) => (!min || r.nextRunAt < min) ? r.nextRunAt : min, 0);
+    if (soonest > 0) {
+      const diff = Math.max(0, Math.round((soonest - Date.now()) / 60000));
+      document.getElementById('sched-next-pill').textContent =
+        `⏰ Next scheduled: ${diff}m`;
+    }
   }
 
-  if(!s.lastRunTs){
-    dot.className='run-dot idle';
-    status.textContent='No runs yet today — scheduler runs 24/7, next check within the hour';
-    return;
-  }
-
-  const diff=Date.now()-s.lastRunTs*1000;
-  const minsAgo=Math.floor(diff/60000);
-  const lastStr=minsAgo<2?'just now':minsAgo<60?`${minsAgo}m ago`:`${Math.floor(minsAgo/60)}h ${minsAgo%60}m ago`;
-  dot.className='run-dot idle';
-  const runParts=[];
-  if((s.runsScheduled||0)>0) runParts.push(`${s.runsScheduled} scheduled`);
-  if((s.runsManual||0)>0)    runParts.push(`${s.runsManual} manual`);
-  if((s.runsForce||0)>0)     runParts.push(`${s.runsForce} force`);
-  const runPart=runParts.length>0?runParts.join(' · ')+' today':`${s.runsToday||0} run${(s.runsToday||0)!==1?'s':''} today`;
-  if(cronRunning){
-    const nextStr=s.nextRunTs?fmtCountdown(s.nextRunTs):'soon';
-    status.textContent=`Last run ${lastStr} · Next run in ${nextStr} · ${runPart}`;
-  } else {
-    status.textContent=`Last run ${lastStr} · Scheduler OFF · ${runPart}`;
-  }
-}
-
-function switchTab(tab,el){
-  activeTab=tab;activeFilter=null;activeDateFilter=null;activeUploadDateFilter=null;activeDownloadDateFilter=null;activeFailureDateFilter=null;
-  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
-  el.classList.add('active');
-  render();
-}
-
-function render(){
-  if(activeTab==='today') renderToday();
-  else if(activeTab==='uploads') renderUploads();
-  else if(activeTab==='downloads') renderDownloads();
-  else if(activeTab==='failures') renderFailures();
-  else if(activeTab==='history') renderHistory();
-  else renderLog();
-}
-
-// ── TODAY ────────────────────────────────────────────────────────────────────
-function renderToday(){
-  const today=new Date().toLocaleDateString('en-CA');
-  const todayGroup=D.uploads.find(g=>g.date===today);
-  const todayUploads=todayGroup?todayGroup.uploads:[];
-
-  // Today's downloads
-  const todayDownloads=D.downloads.filter(d=>{
-    if(!d.downloadedAt) return false;
-    try{return new Date(d.downloadedAt).toLocaleDateString('en-CA')===today;}catch{return false;}
-  });
-
-  // Group uploads by videoFile
-  const byFile={};
-  todayUploads.forEach(u=>{
-    if(!byFile[u.videoFile]) byFile[u.videoFile]={videoFile:u.videoFile,title:u.title||'',uploads:[]};
-    byFile[u.videoFile].uploads.push(u);
-  });
-  const videos=Object.values(byFile).sort((a,b)=>{
-    const la=a.uploads.map(u=>u.uploadedAt).sort().pop()||'';
-    const lb=b.uploads.map(u=>u.uploadedAt).sort().pop()||'';
-    return lb.localeCompare(la);
-  });
-
-  // Sidebar: platform filter
-  const counts={};
-  todayUploads.forEach(u=>{counts[u.platform]=(counts[u.platform]||0)+1;});
-  let s='<div class="stitle">Platform</div>';
-  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderToday()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${videos.length}</span></div>`;
-  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderToday()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
-  document.getElementById('sidebar').innerHTML=s;
-
-  const filteredVideos=activeFilter?videos.filter(v=>v.uploads.some(u=>u.platform===activeFilter)):videos;
-  const filteredDls=activeFilter?todayDownloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter)):todayDownloads;
-
-  if(!filteredVideos.length&&!filteredDls.length){
-    document.getElementById('main').innerHTML='<div class="empty"><h2>No activity today yet</h2><p>The pipeline will run automatically, or use Run Now.</p></div>';
-    return;
-  }
-
-  // Downloads column — card grid
-  const dlCards=filteredDls.map(d=>{
-    const srcDot=d.source==='bluesky'?'#0085ff':'#4a80d4';
-    const srcText=d.source==='bluesky'?'#79c0ff':'#7eb2ff';
-    const srcBadge=d.sourceUrl
-      ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
-      :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
-    const platBadges=(d.uploadedTo||[]).map(pu=>{
-      const p=pu.platform||pu; const c=pc(p);
-      return pu.url
-        ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
-        :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
+  const grid = document.getElementById('workers-grid');
+  buildLogSection(ws);
+  grid.innerHTML = ws.map((w, idx) => {
+    const budget = w.budget || {};
+    const bars = PLAT_KEYS.map(p => {
+      const cfg      = PLAT[p];
+      const b        = budget[p] || {used:0, max:1, attempts:[]};
+      const used     = b.used || 0;
+      const max      = b.max > 0 ? b.max : 1;
+      const attempts = b.attempts || [];
+      const overload = used > max;
+      const complete = !overload && used >= max;
+      const trackBorder = overload ? '1px solid #ff9800' : complete ? '1px solid #2196f3' : 'none';
+      const segW = (100 / max).toFixed(2);
+      const segs = attempts.map(r =>
+        `<div style="width:${segW}%;height:100%;background:${r==='ok'?(complete||overload?'#2196f3':'#4caf50'):'#ef5350'};display:inline-block;border-radius:1px;margin-right:1px;box-sizing:border-box"></div>`
+      ).join('');
+      const empty = Math.max(0, max - attempts.length);
+      const emptySegs = Array(empty).fill(
+        `<div style="width:${segW}%;height:100%;background:#1e1e40;display:inline-block;border-radius:1px;margin-right:1px;box-sizing:border-box"></div>`
+      ).join('');
+      return `<div class="plat-row">
+        <div class="plat-ico"><img src="${cfg[0]}" width="14" height="14" style="border-radius:3px;display:block"></div>
+        <div class="plat-name">${cfg[2]}</div>
+        <div class="bar-track" style="background:transparent;display:flex;align-items:center;border:${trackBorder};border-radius:3px">${segs}${emptySegs}</div>
+        <div class="bar-n">${used}/${max}</div>
+      </div>`;
     }).join('');
-    return`<div class="card">
-  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
-  ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
-  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  <div class="cfooter"><span class="cfile">${esc(d.videoFile)}</span>${d.uploaded?'<span style="font-size:10px;color:#3fb950;flex-shrink:0">✓</span>':'<span style="font-size:10px;color:#8b949e;flex-shrink:0">pending</span>'}</div>
-  ${platBadges?`<div class="uploaded-plats">${platBadges}</div>`:''}
-</div>`;
+
+    const nextRun = w.nextRunAt > 0
+      ? '⏰ Next: ' + relTime(w.nextRunAt)
+      : '';
+    const errLine = w.lastError
+      ? `<div class="mrow"><span class="mi">⚠️</span><span class="err">${esc(w.lastError.substring(0,60))}</span></div>`
+      : '';
+
+    const isRunning = w.status === 'RUNNING' || w.status === 'STOPPING';
+    const cardCls = (isRunning ? 'running' : w.status === 'ERROR' ? 'error' : '')
+                  + (w.disabled ? ' disabled-card' : '');
+    const runDis   = isRunning ? 'disabled' : '';
+    const stopCls  = isRunning ? 'btn btn-stop btn-stop-active' : 'btn btn-stop';
+
+    return `<div class="worker-card ${cardCls}">
+      <div class="wh">
+        <div class="thread-icon">${THREAD_ICONS[idx % THREAD_ICONS.length]}</div>
+        <div>
+          <div class="thread-title">${w.name || 'Thread '+(idx+1)}</div>
+        </div>
+        <div class="badge ${w.status}">${w.status}</div>
+        <label class="toggle" title="${w.disabled ? 'Enable thread' : 'Disable thread'}">
+          <input type="checkbox" ${w.disabled ? '' : 'checked'} onchange="toggleWorker('${w.id}', this.checked)">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+
+      <div class="plat-section">${bars}</div>
+
+      <div class="wmeta">
+        <div class="mrow"><span class="mi">⬆</span> Today: <b>${w.uploadsToday || 0}</b> &nbsp;·&nbsp; Session: <b>${w.uploads}</b></div>
+        <div class="mrow"><span class="mi">🕒</span> Last run: ${w.lastRunAt || 'never'}</div>
+        ${nextRun ? `<div class="mrow next-run">${nextRun}</div>` : ''}
+        ${errLine}
+      </div>
+
+      <div class="wbtns">
+        <button class="btn btn-run"   onclick="runWorker('${w.id}')"   ${runDis}>▶ Run</button>
+        <button class="btn btn-force" onclick="forceWorker('${w.id}')" ${runDis}>⚡ Force</button>
+        <button class="${stopCls}"    onclick="stopWorker('${w.id}')">⏹ Stop</button>
+      </div>
+    </div>`;
   }).join('');
-
-  // Uploads column (successes) and Failures column (separate)
-  const todayActivity=(D.activity.find(g=>g.date===today)||{items:[]}).items;
-  const todayFailed=todayActivity.filter(i=>i.status==='failed'&&(!activeFilter||i.platform===activeFilter));
-
-  const uploadCards=filteredVideos.map(v=>{
-    const show=activeFilter?v.uploads.filter(u=>u.platform===activeFilter):v.uploads;
-    const badges=show.map(u=>{
-      const c=pc(u.platform);
-      return u.url
-        ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
-        :`<span class="plat-upload-badge" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
-    }).join('');
-    const lat=show.map(u=>u.uploadedAt).sort().pop()||'';
-    return`<div class="card" style="border-color:#3fb95033">
-  <div class="card-top"><span style="font-size:11px;color:#3fb950">✓ uploaded</span><span class="ctime">${fmtTime(lat)}</span></div>
-  ${v.title?`<div class="ctitle">${esc(v.title)}</div>`:''}
-  <div class="history-plats" style="margin-top:6px">${badges}</div>
-  <div class="cfooter"><span class="cfile">${esc(v.videoFile)}</span></div>
-</div>`;
-  }).join('');
-
-  const failedCards=todayFailed.map(i=>`<div class="card" style="border-left:3px solid #f85149">
-  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
-  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
-  <div class="cerr">⚠ ${esc(i.error)}</div>
-  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
-</div>`).join('');
-
-  document.getElementById('main').innerHTML=`<div>
-  <div class="day-hdr" style="margin-bottom:14px">
-    <span class="day-date">Today — ${new Date().toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'})}</span>
-    <span class="day-cnt">${filteredDls.length} downloaded · ${filteredVideos.length} uploaded · <span style="color:${todayFailed.length?'#f85149':'#8b949e'}">${todayFailed.length} failed</span></span>
-  </div>
-  <div class="history-cols">
-    <div>
-      <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${filteredDls.length})</div>
-      ${filteredDls.length?`<div class="grid">${dlCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads today</div>'}
-    </div>
-    <div>
-      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${filteredVideos.length})</div>
-      ${filteredVideos.length?`<div class="grid">${uploadCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads yet</div>'}
-    </div>
-    <div>
-      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${todayFailed.length})</div>
-      ${todayFailed.length?`<div class="grid">${failedCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No failures</div>'}
-    </div>
-  </div>
-</div>`;
 }
 
-// ── HISTORY ──────────────────────────────────────────────────────────────────
-function isoDate(iso){if(!iso)return'unknown';try{return new Date(iso).toLocaleDateString('en-CA');}catch{return iso.substring?iso.substring(0,10):'unknown';}}
+function updateWorkerLog(id, text, cls) {
+  if (!workerLogs[id]) workerLogs[id] = [];
+  workerLogs[id].push({text, cls: cls||''});
+  if (workerLogs[id].length > 100) workerLogs[id].shift();
+  if (id === activeLogTab) renderLogPane();
+}
 
-function renderHistory(){
-  // Sidebar: platform filter
-  const allUploadItems=D.uploads.flatMap(g=>g.uploads);
-  const counts={};
-  allUploadItems.forEach(u=>{counts[u.platform]=(counts[u.platform]||0)+1;});
-  let s='<div class="stitle">Platform</div>';
-  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderHistory()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${allUploadItems.length}</span></div>`;
-  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderHistory()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
-  document.getElementById('sidebar').innerHTML=s;
+function buildLogSection(workers) {
+  const section = document.getElementById('log-section');
+  const tabBar  = document.getElementById('log-tab-bar');
+  if (!workers || !workers.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+  const ids = workers.map(w => w.id).join(',');
+  if (tabBar.dataset.ids !== ids) {
+    tabBar.dataset.ids = ids;
+    if (!activeLogTab || !workers.find(w => w.id === activeLogTab))
+      activeLogTab = workers[0].id;
+    tabBar.innerHTML = workers.map((w, i) =>
+      `<div class="log-tab${activeLogTab === w.id ? ' active' : ''}" onclick="switchLogTab('${w.id}')" data-wid="${w.id}">${THREAD_ICONS[i % THREAD_ICONS.length]} ${w.name || 'Thread '+(i+1)}</div>`
+    ).join('');
+  }
+  renderLogPane();
+}
 
-  // Build date map: date -> {uploadsByFile:{}, downloads:[]}
-  const dateMap={};
-  const ensureDate=d=>{if(!dateMap[d])dateMap[d]={uploadsByFile:{},downloads:[]};};
+async function switchLogTab(id) {
+  activeLogTab = id;
+  document.querySelectorAll('.log-tab').forEach(t => t.classList.toggle('active', t.dataset.wid === id));
+  const events = await api('/api/worker/' + id + '/recent');
+  if (events) recentEventsCache[id] = events;
+  renderLogPane();
+}
 
-  D.uploads.forEach(group=>{
-    group.uploads.forEach(u=>{
-      const d=group.date||'unknown';
-      ensureDate(d);
-      const byFile=dateMap[d].uploadsByFile;
-      if(!byFile[u.videoFile]) byFile[u.videoFile]={videoFile:u.videoFile,title:u.title||'',latestAt:u.uploadedAt||'',entries:[]};
-      byFile[u.videoFile].entries.push(u);
-      if((u.uploadedAt||'')>byFile[u.videoFile].latestAt) byFile[u.videoFile].latestAt=u.uploadedAt;
+function renderLogPane() {
+  const pane = document.getElementById('log-pane');
+  if (!pane || !activeLogTab) return;
+
+  const actions = workerLogs[activeLogTab] || [];
+  const recent  = recentEventsCache[activeLogTab] || [];
+
+  // Budget summary header — read from last cached workers response
+  const cachedWorkers = window._lastWorkers || [];
+  const worker  = cachedWorkers.find(w => w.id === activeLogTab);
+  const budget  = worker ? (worker.budget || {}) : {};
+  const budgetParts = Object.entries(budget)
+    .filter(([,b]) => b.max > 0)
+    .map(([p, b]) => {
+      const c = b.used > b.max ? '#ffc107' : b.used >= b.max ? '#2196f3' : b.used > 0 ? '#e94560' : '#444';
+      return `<span style="color:${c}">${p} ${b.used}/${b.max}</span>`;
     });
-  });
+  const budgetLine = budgetParts.length
+    ? `<div style="color:#555;padding-bottom:5px;margin-bottom:5px;border-bottom:1px solid #1a1a30">📊 ${budgetParts.join(' &nbsp;·&nbsp; ')}</div>`
+    : '';
 
-  D.downloads.forEach(d=>{
-    const date=isoDate(d.downloadedAt);
-    ensureDate(date);
-    dateMap[date].downloads.push(d);
-  });
+  // Recent events: API returns DESC (newest first) — reverse to ASC for terminal view
+  const recentHtml = [...recent].reverse().map(r => {
+    const t   = r.at ? new Date(r.at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '';
+    const wid = activeLogTab;
+    if (r.type === 'upload') {
+      let lines = `<div class="lok">[${t}] [${wid}][OK] ${esc(r.platform)} → <a class="log-link" href="${r.url}" target="_blank">${esc(r.url)}</a></div>`;
+      if (r.title)     lines += `<div style="color:#3a5a3a">[${t}]  Title: ${esc(r.title)}</div>`;
+      if (r.videoFile) lines += `<div style="color:#333">[${t}]  File: ${esc(r.videoFile)}</div>`;
+      return lines;
+    } else if (r.type === 'failure') {
+      let lines = `<div class="lerr">[${t}] [${wid}][FAIL] ${esc(r.platform)}/${esc(r.videoFile||'')} : ${esc(r.error||'')}</div>`;
+      if (r.title) lines += `<div style="color:#4a2a2a">[${t}]  Title: ${esc(r.title)}</div>`;
+      return lines;
+    } else if (r.type === 'ratelimit') {
+      const reset = (r.resetAt || r.coolUntil || '').substring(0, 19).replace('T', ' ');
+      return `<div class="lwrn">[${t}] [${wid}][RATE-LIMIT] ${esc(r.platform)} — reset ${reset}</div>`;
+    } else if (r.type === 'event') {
+      const sub  = r.subtype || '';
+      const cls  = sub === 'ok' ? 'lok' : sub === 'fail' ? 'lerr' : sub === 'skip' ? 'lwrn' : '';
+      const pfx  = sub === 'ok' ? '[OK]' : sub === 'fail' ? '[FAIL]' : sub === 'skip' ? '[SKIP]' : '[RUN]';
+      const plat = r.platform ? `[${r.platform}] ` : '';
+      return `<div class="${cls}" style="${cls?'':'color:#666'}">[${t}] ${pfx} ${plat}${esc(r.message)}</div>`;
+    }
+    return '';
+  }).join('');
 
-  // Always include today in the date list even if no data yet
-  const todayStr=new Date().toLocaleDateString('en-CA');
-  if(!dateMap[todayStr]) dateMap[todayStr]={uploadsByFile:{},downloads:[]};
-  const allDates=Object.keys(dateMap).filter(d=>d!=='unknown').sort().reverse();
-  if(dateMap['unknown']) allDates.push('unknown');
-  if(!allDates.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No history yet</h2></div>';return;}
+  // Action logs (session button clicks) go at the bottom — always newest
+  const actionHtml = actions.map(l => `<div class="${l.cls}">${esc(l.text)}</div>`).join('');
 
-  // Date filter chips above content
-  const chipHtml=`<div class="date-filter">
-    <span class="date-chip${activeDateFilter===null?' active':''}" onclick="activeDateFilter=null;renderHistory()">All dates</span>
-    ${allDates.filter(d=>d!=='unknown').map(d=>`<span class="date-chip${activeDateFilter===d?' active':''}" onclick="activeDateFilter='${d}';renderHistory()">${fmtDate(d)}</span>`).join('')}
-  </div>`;
+  const divider1 = recentHtml && actionHtml
+    ? '<div style="border-top:1px solid #1e1e3a;margin:5px 0;opacity:.5"></div>' : '';
 
-  const dates=activeDateFilter?[activeDateFilter]:allDates;
+  pane.innerHTML = (budgetLine || recentHtml || actionHtml)
+    ? budgetLine + recentHtml + divider1 + actionHtml
+    : '<span style="color:#333">No activity yet — click Run to start</span>';
 
-  const html=dates.map(date=>{
-    const day=dateMap[date];
-    if(!day) return'';
-
-    // Left column: Downloads (filter by uploadedTo platform when filter active)
-    const filteredDls=activeFilter
-      ?day.downloads.filter(d=>(d.uploadedTo||[]).some(p=>p.platform===activeFilter))
-      :day.downloads;
-    const dlCards=filteredDls.map(d=>{
-      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':d.source==='twitch'?'#9146ff':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':d.source==='twitch'?'#bf94ff':'#7eb2ff';
-      const srcBadge=d.sourceUrl
-        ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
-        :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
-      const platBadges=(d.uploadedTo||[]).map(pu=>{
-        const p=pu.platform||pu; const c=pc(p);
-        return pu.url
-          ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
-          :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
-      }).join('');
-      return`<div class="card">
-  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
-  ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
-  ${d.description?`<div class="cdesc">${esc(d.description.substring(0,120))}${d.description.length>120?'…':''}</div>`:''}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
-  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  <div class="cfooter"><span class="cfile">${esc(d.videoFile)}</span>${d.uploaded?'<span style="font-size:10px;color:#3fb950;flex-shrink:0">✓</span>':'<span style="font-size:10px;color:#8b949e;flex-shrink:0">pending</span>'}</div>
-  ${platBadges?`<div class="uploaded-plats">${platBadges}</div>`:''}
-</div>`;
-    }).join('');
-
-    // Right column: Uploads — card grid
-    const uploadVideos=Object.values(day.uploadsByFile);
-    const filteredVideos=activeFilter
-      ?uploadVideos.filter(v=>v.entries.some(u=>u.platform===activeFilter))
-      :uploadVideos;
-    filteredVideos.sort((a,b)=>b.latestAt.localeCompare(a.latestAt));
-
-    const uploadCards=filteredVideos.map(v=>{
-      const show=activeFilter?v.entries.filter(u=>u.platform===activeFilter):v.entries;
-      const badges=show.map(u=>{
-        const c=pc(u.platform);
-        return u.url
-          ?`<a class="plat-upload-badge" href="${esc(u.url)}" target="_blank" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</a>`
-          :`<span class="plat-upload-badge" title="${fmtTime(u.uploadedAt)}" style="background:${c.bg};color:${c.text}">${platIcon(u.platform)}${esc(u.platform)}</span>`;
-      }).join('');
-      return`<div class="card">
-  <div class="card-top"><span style="font-size:11px;color:#3fb950">✓ uploaded</span><span class="ctime">${fmtTime(v.latestAt)}</span></div>
-  ${v.title?`<div class="ctitle">${esc(v.title)}</div>`:''}
-  <div class="history-plats" style="margin-top:6px">${badges}</div>
-  <div class="cfooter"><span class="cfile">${esc(v.videoFile)}</span></div>
-</div>`;
-    }).join('');
-
-    // Failures column — from D.activity for this date
-    const actGroup=D.activity.find(g=>g.date===date);
-    const dateFailed=(actGroup?actGroup.items:[]).filter(i=>i.status==='failed'&&(!activeFilter||i.platform===activeFilter));
-    const failedCards=dateFailed.map(i=>`<div class="card" style="border-left:3px solid #f85149">
-  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
-  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
-  <div class="cerr">⚠ ${esc(i.error)}</div>
-  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
-</div>`).join('');
-
-    if(!uploadCards&&!dlCards&&!failedCards) return'';
-
-    const totalUploaded=filteredVideos.length;
-    const totalDownloaded=filteredDls.length;
-    return`<div class="day-group">
-  <div class="day-hdr"><span class="day-date">${fmtDate(date)}</span><span class="day-cnt">${totalDownloaded} downloaded · ${totalUploaded} uploaded · <span style="color:${dateFailed.length?'#f85149':'#8b949e'}">${dateFailed.length} failed</span></span></div>
-  <div class="history-cols">
-    <div>
-      <div class="history-col-hdr" style="color:#79c0ff99">↓ Downloaded (${totalDownloaded})</div>
-      ${dlCards?`<div class="grid">${dlCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No downloads</div>'}
-    </div>
-    <div>
-      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${totalUploaded})</div>
-      ${uploadCards?`<div class="grid">${uploadCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No uploads</div>'}
-    </div>
-    <div>
-      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${dateFailed.length})</div>
-      ${failedCards?`<div class="grid">${failedCards}</div>`:'<div style="color:#484f58;font-size:12px;padding:8px 0">No failures</div>'}
-    </div>
-  </div>
-</div>`;
-  }).filter(Boolean).join('');
-
-  document.getElementById('main').innerHTML=chipHtml+(html||'<div class="empty"><h2>No history for selected date</h2></div>');
+  pane.scrollTop = pane.scrollHeight;
 }
 
-// ── UPLOADS ──────────────────────────────────────────────────────────────────
-let activeUploadDateFilter=null;
-function renderUploads(){
-  // Sidebar: platform filter
-  const allItems=D.activity.flatMap(g=>g.items);
-  const counts={};
-  allItems.forEach(i=>{counts[i.platform]=(counts[i.platform]||0)+1;});
-  let s='<div class="stitle">Platform</div>';
-  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderUploads()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${allItems.length}</span></div>`;
-  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderUploads()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
-  document.getElementById('sidebar').innerHTML=s;
-
-  const today=new Date().toLocaleDateString('en-CA');
-  // Always include today even if empty
-  const dateSet=new Set(D.activity.map(g=>g.date));
-  dateSet.add(today);
-  const allDates=[...dateSet].filter(d=>d!=='unknown').sort().reverse();
-
-  // Count successes/failures across all activity
-  let totalOk=0,totalFail=0;
-  D.activity.forEach(g=>g.items.forEach(i=>i.status==='success'?totalOk++:totalFail++));
-
-  // Date chips
-  const chips=`<div class="date-filter">
-    <span class="date-chip${activeUploadDateFilter===null?' active':''}" onclick="activeUploadDateFilter=null;renderUploads()">All dates</span>
-    ${allDates.map(d=>`<span class="date-chip${activeUploadDateFilter===d?' active':''}" onclick="activeUploadDateFilter='${d}';renderUploads()">${fmtDate(d)}</span>`).join('')}
-  </div>`;
-
-  const dates=activeUploadDateFilter?[activeUploadDateFilter]:allDates;
-  const html=dates.map(date=>{
-    const group=D.activity.find(g=>g.date===date);
-    const allGroupItems=group?group.items:[];
-    const items=activeFilter?allGroupItems.filter(i=>i.platform===activeFilter):allGroupItems;
-    if(!items.length&&date!==today) return'';
-    const ok=items.filter(i=>i.status==='success').length;
-    const fail=items.filter(i=>i.status==='failed').length;
-
-    const okCards=items.filter(i=>i.status==='success').map(i=>{
-      const c=pc(i.platform);
-      return`<div class="card" style="border-color:#3fb95033">
-  <div class="card-top">${i.url?`<a href="${esc(i.url)}" target="_blank" class="badge" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(i.platform)}${esc(i.platform)} ↗</a>`:`<span class="badge" style="background:${c.bg};color:${c.text}">${platIcon(i.platform)}${esc(i.platform)}</span>`}<span class="ctime">${fmtTime(i.at)}</span></div>
-  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
-  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
-</div>`;
-    }).join('');
-
-    const failCards=items.filter(i=>i.status==='failed').map(i=>`<div class="card" style="border-left:3px solid #f85149">
-  <div class="card-top"><span class="badge" style="background:#f8514922;color:#f85149">${platIcon(i.platform)}${esc(i.platform)}</span><span class="ctime">${fmtTime(i.at)}</span></div>
-  ${i.title?`<div class="ctitle">${esc(i.title)}</div>`:''}
-  <div class="cerr">⚠ ${esc(i.error)}</div>
-  <div class="cfooter"><span class="cfile">${esc(i.videoFile)}</span></div>
-</div>`).join('');
-
-    return`<div class="day-group">
-  <div class="day-hdr">
-    <span class="day-date">${fmtDate(date)}</span>
-    <span class="day-cnt" style="color:#3fb950">✓ ${ok} uploaded</span>
-    <span class="day-cnt" style="color:${fail?'#f85149':'#8b949e'};background:${fail?'#f8514922':'transparent'}">✗ ${fail} failed</span>
-  </div>
-  ${items.length?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start">
-    <div>
-      <div class="history-col-hdr" style="color:#3fb95099">↑ Uploaded (${ok})</div>
-      ${okCards||'<div style="color:#484f58;font-size:12px;padding:8px 0">None</div>'}
-    </div>
-    <div>
-      <div class="history-col-hdr" style="color:#f8514999">✗ Failed (${fail})</div>
-      ${failCards||'<div style="color:#484f58;font-size:12px;padding:8px 0">None</div>'}
-    </div>
-  </div>`:'<div style="color:#484f58;font-size:12px;padding:12px 0">No uploads yet today</div>'}
-</div>`;
-  }).filter(Boolean).join('');
-
-  document.getElementById('main').innerHTML=chips+(html||'<div class="empty"><h2>No upload activity yet</h2></div>');
-}
-
-// ── DOWNLOADS ────────────────────────────────────────────────────────────────
-let activeDownloadDateFilter=null;
-function renderDownloads(){
-  // Source sidebar
-  const sources=['all','bluesky','dailymotion','reddit','twitch'];
-  let s='<div class="stitle">Source</div>';
-  sources.forEach(src=>{
-    const cnt=src==='all'?D.downloads.length:D.downloads.filter(d=>d.source===src).length;
-    const dot=src==='bluesky'?'#0085ff':src==='reddit'?'#ff4500':src==='twitch'?'#9146ff':src==='dailymotion'?'#4a80d4':'#8b949e';
-    s+=`<div class="fbtn${activeFilter===(src==='all'?null:src)?' active':''}" onclick="activeFilter=${src==='all'?'null':`'${src}'`};renderDownloads()"><span class="fdot" style="background:${dot}"></span>${src.charAt(0).toUpperCase()+src.slice(1)}<span class="fcnt">${cnt}</span></div>`;
-  });
-  document.getElementById('sidebar').innerHTML=s;
-
-  const filtered=D.downloads.filter(d=>!activeFilter||d.source===activeFilter);
-  if(!filtered.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No downloads yet</h2><p>Run the pipeline to download videos.</p></div>';return;}
-
-  // Group by date client-side
-  const today=new Date().toLocaleDateString('en-CA');
-  const byDate={};
-  const addDate=d=>{if(!byDate[d])byDate[d]=[];};
-  addDate(today); // always show today
-  filtered.forEach(d=>{
-    let date='unknown';
-    try{date=d.downloadedAt?new Date(d.downloadedAt).toLocaleDateString('en-CA'):'unknown';}catch{}
-    addDate(date);
-    byDate[date].push(d);
-  });
-  const allDates=Object.keys(byDate).filter(d=>d!=='unknown').sort().reverse();
-  if(byDate['unknown']&&byDate['unknown'].length) allDates.push('unknown');
-
-  // Date chips
-  const chips=`<div class="date-filter">
-    <span class="date-chip${activeDownloadDateFilter===null?' active':''}" onclick="activeDownloadDateFilter=null;renderDownloads()">All dates</span>
-    ${allDates.filter(d=>d!=='unknown').map(d=>`<span class="date-chip${activeDownloadDateFilter===d?' active':''}" onclick="activeDownloadDateFilter='${d}';renderDownloads()">${fmtDate(d)}</span>`).join('')}
-  </div>`;
-
-  const dates=activeDownloadDateFilter?[activeDownloadDateFilter]:allDates;
-  const html=dates.map(date=>{
-    const list=byDate[date]||[];
-    if(!list.length&&date!==today) return'';
-    const failed=list.filter(d=>!d.videoFile||d.videoFile==='null').length;
-
-    const cards=list.map(d=>{
-      const ok=d.videoFile&&d.videoFile!=='null';
-      const srcDot=d.source==='bluesky'?'#0085ff':d.source==='reddit'?'#ff4500':d.source==='twitch'?'#9146ff':'#4a80d4';
-      const srcText=d.source==='bluesky'?'#79c0ff':d.source==='reddit'?'#ff6314':d.source==='twitch'?'#bf94ff':'#7eb2ff';
-      const srcBadge=d.sourceUrl
-        ?`<a href="${esc(d.sourceUrl)}" target="_blank" class="badge" style="background:${srcDot}22;color:${srcText};text-decoration:none">${d.source} ↗</a>`
-        :`<span class="badge" style="background:${srcDot}22;color:${srcText}">${d.source}</span>`;
-      const platBadges=(d.uploadedTo||[]).map(pu=>{
-        const p=pu.platform||pu; const c=pc(p);
-        return pu.url
-          ?`<a href="${esc(pu.url)}" target="_blank" class="uplat" style="background:${c.bg};color:${c.text};text-decoration:none">${platIcon(p)}${esc(p)} ↗</a>`
-          :`<span class="uplat" style="background:${c.bg};color:${c.text}">${platIcon(p)}${esc(p)}</span>`;
-      }).join('');
-      const border=ok?'':(ok===false?'border-left:3px solid #f85149':'');
-      return`<div class="card" style="${border}">
-  <div class="card-top">${srcBadge}<span class="ctime">${fmtTime(d.downloadedAt)}</span></div>
-  ${d.title?`<div class="ctitle">${esc(d.title)}</div>`:'<div class="ctitle" style="color:#484f58">No title</div>'}
-  ${d.description?`<div class="cdesc">${esc(d.description.substring(0,130))}${d.description.length>130?'…':''}</div>`:''}
-  ${d.author?`<div style="font-size:11px;color:#8b949e;margin-bottom:5px">👤 ${esc(d.author)}</div>`:''}
-  <div class="ceng">${d.likes?`❤️ ${d.likes.toLocaleString()}`:''}${d.reposts?` 🔁 ${d.reposts.toLocaleString()}`:''}${d.views?` 👁 ${d.views.toLocaleString()}`:''}</div>
-  ${!ok?`<div class="cerr" style="margin-top:6px">⚠ Download failed — file not saved</div>`:''}
-  <div class="cfooter">
-    <span class="cfile">${esc(d.videoFile||'—')}</span>
-    ${d.uploaded?`<span style="font-size:10px;color:#3fb950;flex-shrink:0">✓ uploaded</span>`:'<span style="font-size:10px;color:#8b949e;flex-shrink:0">pending</span>'}
-  </div>
-  ${platBadges?`<div class="uploaded-plats">${platBadges}</div>`:''}
-</div>`;
-    }).join('');
-
-    return`<div class="day-group">
-  <div class="day-hdr">
-    <span class="day-date">${fmtDate(date)}</span>
-    <span class="day-cnt">${list.length} video${list.length!==1?'s':''}</span>
-    ${failed>0?`<span class="day-cnt" style="color:#f85149;background:#f8514922">✗ ${failed} failed</span>`:''}
-  </div>
-  ${list.length?`<div class="grid">${cards}</div>`:'<div style="color:#484f58;font-size:12px;padding:12px 0">No downloads yet today</div>'}
-</div>`;
-  }).filter(Boolean).join('');
-
-  document.getElementById('main').innerHTML=chips+(html||'<div class="empty"><h2>Nothing for selected date</h2></div>');
-}
-
-// ── FAILURES ─────────────────────────────────────────────────────────────────
-let activeFailureDateFilter=null;
-function renderFailures(){
-  // Sidebar: platform filter
-  const counts={};
-  D.failures.forEach(f=>{counts[f.platform]=(counts[f.platform]||0)+1;});
-  let s='<div class="stitle">Platform</div>';
-  s+=`<div class="fbtn${activeFilter===null?' active':''}" onclick="activeFilter=null;renderFailures()"><span class="fdot" style="background:#8b949e"></span>All<span class="fcnt">${D.failures.length}</span></div>`;
-  Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([p,c])=>{const cl=pc(p);s+=`<div class="fbtn${activeFilter===p?' active':''}" onclick="activeFilter='${p}';renderFailures()">${platIcon(p)}<span class="fdot" style="background:${cl.dot}"></span>${p}<span class="fcnt">${c}</span></div>`;});
-  document.getElementById('sidebar').innerHTML=s;
-
-  const filtered=D.failures.filter(f=>!activeFilter||f.platform===activeFilter);
-  if(!filtered.length){document.getElementById('main').innerHTML='<div class="empty"><h2>No failures</h2><p>All uploads succeeded.</p></div>';return;}
-
-  // Group by date
-  const byDate={};
-  const addDate=d=>{if(!byDate[d])byDate[d]=[];};
-  filtered.forEach(f=>{
-    let date='unknown';
-    try{date=f.failedAt?new Date(f.failedAt).toLocaleDateString('en-CA'):'unknown';}catch{}
-    addDate(date);
-    byDate[date].push(f);
-  });
-  const allDates=Object.keys(byDate).filter(d=>d!=='unknown').sort().reverse();
-  if(byDate['unknown']&&byDate['unknown'].length) allDates.push('unknown');
-
-  const chips=`<div class="date-filter">
-    <span class="date-chip${activeFailureDateFilter===null?' active':''}" onclick="activeFailureDateFilter=null;renderFailures()">All dates</span>
-    ${allDates.filter(d=>d!=='unknown').map(d=>`<span class="date-chip${activeFailureDateFilter===d?' active':''}" onclick="activeFailureDateFilter='${d}';renderFailures()">${fmtDate(d)}</span>`).join('')}
-  </div>`;
-
-  const dates=activeFailureDateFilter?[activeFailureDateFilter]:allDates;
-  const html=dates.map(date=>{
-    const list=byDate[date]||[];
-    if(!list.length) return'';
-    const cards=list.map(f=>{
-      return`<div class="card" style="border-left:3px solid #f85149">
-  <div class="card-top">
-    <span class="badge" style="background:#f8514922;color:#f85149">${platIcon(f.platform)}${esc(f.platform)}</span>
-    <span class="ctime">${fmtDateTime(f.failedAt)}</span>
-  </div>
-  ${f.title?`<div class="ctitle">${esc(f.title)}</div>`:''}
-  <div class="cerr">⚠ ${esc(f.error)}</div>
-  <div class="cfooter"><span class="cfile">${esc(f.videoFile)}</span></div>
-</div>`;
-    }).join('');
-    return`<div class="day-group">
-  <div class="day-hdr">
-    <span class="day-date">${fmtDate(date)}</span>
-    <span class="day-cnt" style="color:#f85149;background:#f8514922">✗ ${list.length} failed</span>
-  </div>
-  <div class="grid">${cards}</div>
-</div>`;
-  }).filter(Boolean).join('');
-
-  document.getElementById('main').innerHTML=chips+(html||'<div class="empty"><h2>No failures for selected date</h2></div>');
-}
-
-// ── LOG ───────────────────────────────────────────────────────────────────────
-let logFilter='';
-function renderLog(){
-  document.getElementById('sidebar').innerHTML='';
-  document.getElementById('main').innerHTML=`
-<div class="log-hdr">
-  <input class="log-search" id="logSearch" placeholder="Filter logs..." oninput="logFilter=this.value;renderLogContent()" value="${esc(logFilter)}">
-  <button class="btn-sm" onclick="document.getElementById('logBox').scrollTop=999999">↓ Bottom</button>
-  <button class="btn-sm" onclick="document.getElementById('logBox').scrollTop=0">↑ Top</button>
-</div>
-<div class="log-wrap" id="logBox"><span style="color:#484f58">Loading...</span></div>`;
-  fetch('/api/log').then(r=>r.json()).then(text=>{
-    window._logText=text;
-    renderLogContent();
-    const box=document.getElementById('logBox');
-    if(!logFilter) box.scrollTop=box.scrollHeight;
+// Track previous worker states for log updates
+const prevStatus = {};
+async function pollWorkerStatus() {
+  const ws = await api('/api/workers');
+  if (!ws) return;
+  ws.forEach(w => {
+    const prev = prevStatus[w.id];
+    if (prev && prev !== w.status) {
+      const ts = new Date().toLocaleTimeString('en-GB', {hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      if (w.status === 'RUNNING')
+        updateWorkerLog(w.id, `[${ts}] Run started`, 'lok');
+      else if (w.status === 'IDLE' && prev === 'RUNNING')
+        updateWorkerLog(w.id, `[${ts}] Run complete · +${w.uploads} uploads`, 'lok');
+      else if (w.status === 'ERROR')
+        updateWorkerLog(w.id, `[${ts}] ERROR: ${w.lastError}`, 'lerr');
+      else if (w.status === 'STOPPING')
+        updateWorkerLog(w.id, `[${ts}] Stopping…`, 'lwrn');
+    }
+    prevStatus[w.id] = w.status;
   });
 }
 
-function renderLogContent(){
-  const box=document.getElementById('logBox');
-  if(!box||!window._logText) return;
-  const filter=logFilter.toLowerCase();
-  const lines=window._logText.split('\\n');
-  const html=lines.filter(l=>!filter||l.toLowerCase().includes(filter)).map(line=>{
-    const e=esc(line);
-    if(line.includes('[OK]')||line.includes('✅')||line.includes('complete')||line.includes('Uploaded to')||line.includes('OK')) return`<span class="ok">${e}</span>`;
-    if(line.includes('[FAIL]')||line.includes('⚠')||line.includes('FATAL')||line.includes('Exception')||line.includes('Error')||line.includes('FAILED')) return`<span class="fail-line">${e}</span>`;
-    if(line.includes('━━━')||line.includes('===')||line.includes('🚀')||line.includes('📥')||line.includes('📤')) return`<span class="sep">${e}</span>`;
-    if(line.includes('Sleeping')||line.includes('Waiting')||line.includes('Processing')||line.includes('⏳')||line.includes('⏰')||line.includes('🚫')) return`<span class="warn">${e}</span>`;
-    if(line.includes('Scanning')||line.includes('Fetching')||line.includes('Found')) return`<span class="dim">${e}</span>`;
-    return e;
-  }).join('\\n');
-  box.innerHTML=html;
+function ts() { return new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
+async function runWorker(id)     { updateWorkerLog(id,`[${ts()}] ▶ Run triggered`,'lok');  await api('/api/worker/'+id+'/run');   loadWorkers(); }
+async function forceWorker(id)   { updateWorkerLog(id,`[${ts()}] ⚡ Force run — budget bypassed`,'lwrn'); await api('/api/worker/'+id+'/force'); loadWorkers(); }
+async function stopWorker(id)    { updateWorkerLog(id,`[${ts()}] ⏹ Stop requested`,'lwrn'); await api('/api/worker/'+id+'/stop');  loadWorkers(); }
+async function disableWorker(id) { await api('/api/worker/'+id+'/disable'); updateWorkerLog(id,`[${ts()}] ⊘ Thread disabled — scheduler will skip until re-enabled`,'lwrn'); loadWorkers(); }
+async function enableWorker(id)  { await api('/api/worker/'+id+'/enable');  updateWorkerLog(id,`[${ts()}] ✓ Thread enabled — will run on next scheduled interval`,'lok');  loadWorkers(); }
+async function toggleWorker(id, enabled) { if (enabled) await enableWorker(id); else await disableWorker(id); }
+async function runAll()          { await api('/api/run/all');  loadWorkers(); }
+async function stopAll()         { await api('/api/run/stop'); loadWorkers(); }
+
+// ── Uploads ──────────────────────────────────────────────────────────
+async function loadUploads() {
+  const data = await api('/api/uploads');
+  if (!data) return;
+  document.getElementById('uploads-body').innerHTML = data.flatMap(g => [
+    `<tr><td colspan="4" class="date-hdr">📅 ${g.date}</td></tr>`,
+    ...(g.uploads||[]).map(u => {
+      const cfg      = PLAT[u.platform];
+      const srcThumb = u.thumbnailUrl || uploadThumb(u.platform, u.url);
+      const img = srcThumb
+        ? `<a href="${u.url||u.videoUrl||'#'}" target="_blank"><img class="thumb" src="${srcThumb}" loading="lazy"></a>`
+        : `<a href="${u.url||'#'}" target="_blank"><div class="thumb-ph">${cfg ? `<img src="${cfg[0]}" width="28" height="28" style="border-radius:6px;opacity:.7">` : '?'}</div></a>`;
+      const tags = (u.hashtags||'').trim();
+      const desc = (u.description||'').trim();
+      return `<tr>
+        <td style="padding:6px 10px">${img}</td>
+        <td>${platTag(u.platform)}</td>
+        <td>
+          <div style="font-size:.82rem">${esc(u.title)}</div>
+          ${desc ? `<div style="font-size:.68rem;color:#555;margin-top:2px">${esc(desc.substring(0,120))}${desc.length>120?'…':''}</div>` : ''}
+          ${tags ? `<div style="font-size:.65rem;color:#4caf50;margin-top:2px">${esc(tags)}</div>` : ''}
+        </td>
+        <td style="font-size:.7rem;color:#555;white-space:nowrap">${fmt(u.uploadedAt)}</td>
+      </tr>`;
+    })
+  ]).join('');
 }
 
-initPlatformSelect();
-refreshAll();
-updateCronStatus();
-setInterval(refreshAll,30000);
-setInterval(updateCronStatus,10000);
-setInterval(()=>{
-  updateStats();
-  updateProgress();
-  updateRunStatus();
-  if(activeTab==='log')renderLog();
-},5000);
+// ── Pool ──────────────────────────────────────────────────────────────
+async function loadPool() {
+  const data = await api('/api/downloads');
+  if (!data) return;
+  const fresh   = data.filter(d => !d.uploadedTo?.length);
+  const partial = data.filter(d => d.uploadedTo?.length > 0 && d.uploadedTo.length < 4);
+  const done    = data.filter(d => d.uploadedTo?.length >= 4);
+  set('pool-total',   data.length);
+  set('pool-fresh',   fresh.length);
+  set('pool-partial', partial.length);
+  set('pool-done',    done.length);
+  document.getElementById('pool-body').innerHTML = data.map(d => {
+    const img = d.thumbnailUrl
+      ? `<a href="${d.videoUrl||'#'}" target="_blank"><img class="thumb" src="${d.thumbnailUrl}" loading="lazy"></a>`
+      : `<div class="thumb-ph">${srcIcon(d.source)}</div>`;
+    return `<tr>
+      <td style="padding:6px 10px">${img}</td>
+      <td><span style="font-size:.75rem">${srcIcon(d.source)} ${d.source}</span></td>
+      <td>${esc(d.title)}</td>
+      <td>${d.duration > 0 ? d.duration+'s' : '—'}</td>
+      <td>${(d.fileSize/1024/1024).toFixed(1)} MB</td>
+      <td>${(d.uploadedTo||[]).map(u=>platTag(u.platform)).join('')}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ── History ───────────────────────────────────────────────────────────
+async function loadHistory() {
+  const data = await api('/api/history');
+  if (!data) return;
+  document.getElementById('hist-body').innerHTML = data.map(r => {
+    const img = r.thumbnailUrl
+      ? `<a href="${r.videoUrl||'#'}" target="_blank"><img class="thumb" src="${r.thumbnailUrl}" loading="lazy"></a>`
+      : `<div class="thumb-ph" style="font-size:.6rem;color:#333">no thumb</div>`;
+    const tags = (r.hashtags||'').trim();
+    return `<tr>
+      <td style="padding:6px 10px">${img}</td>
+      <td>
+        <div style="font-size:.82rem">${esc(r.title)}</div>
+        <div style="font-size:.65rem;color:#444;margin-top:2px">${r.videoFile}</div>
+      </td>
+      <td style="font-size:.65rem;color:#4caf50">${esc(tags)}</td>
+      <td>${(r.uploads||[]).map(u=>platTag(u.platform)).join('')}</td>
+      <td style="font-size:.7rem;color:#555;white-space:nowrap">${fmt(r.uploads?.[0]?.uploadedAt)}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ── Failures ──────────────────────────────────────────────────────────
+async function loadFailures() {
+  const data = await api('/api/failures');
+  if (!data) return;
+  document.getElementById('fail-body').innerHTML = data.map(f =>
+    `<tr class="fail-row">
+      <td style="font-size:.68rem">${f.videoFile}</td>
+      <td>${platTag(f.platform)}</td>
+      <td>${esc(f.title)}</td>
+      <td style="color:#ef5350;font-size:.72rem">${esc(f.error)}</td>
+      <td style="font-size:.68rem;color:#555">${fmt(f.failedAt)}</td>
+    </tr>`
+  ).join('');
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────
+function set(id, v) { const el=document.getElementById(id); if(el) el.textContent=v; }
+function esc(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function fmt(iso) { return (iso||'').substring(0,16).replace('T',' '); }
+function relTime(ms) {
+  const diff = Math.round((ms - Date.now()) / 60000);
+  if (diff <= 0) return 'soon';
+  if (diff < 60) return diff + 'm';
+  return Math.floor(diff/60) + 'h ' + (diff%60) + 'm';
+}
+function platTag(p) {
+  const cfg  = PLAT[p];
+  const icon = cfg ? `<img src="${cfg[0]}" width="12" height="12" style="border-radius:2px;vertical-align:middle">` : '?';
+  return `<span class="plat-tag">${icon} ${cfg ? cfg[2] : p}</span>`;
+}
+function uploadThumb(platform, url) {
+  if (!url) return null;
+  if (platform && platform.startsWith('youtube')) {
+    const m = url.match(/(?:youtu\\.be\\/|[?&]v=)([\\w-]{11})/);
+    if (m) return 'https://img.youtube.com/vi/' + m[1] + '/mqdefault.jpg';
+  }
+  if (platform === 'dailymotion') {
+    const m = url.match(/dailymotion\\.com\\/video\\/([\\w]+)/);
+    if (m) return 'https://www.dailymotion.com/thumbnail/video/' + m[1];
+  }
+  return null;
+}
+
+function srcIcon(s) {
+  const domains = {reddit:'reddit.com', twitch:'twitch.tv', dailymotion:'dailymotion.com', bluesky:'bsky.app'};
+  const d = domains[s];
+  return d ? `<img src="${FAVICON}${d}" width="14" height="14" style="border-radius:3px;vertical-align:middle">` : '📁';
+}
+
+// ── Refresh loop ──────────────────────────────────────────────────────
+async function refresh() {
+  await Promise.all([loadStats(), loadWorkers()]);
+  pollWorkerStatus();
+}
+refresh();
+setInterval(refresh, 8000);
 </script>
 </body>
 </html>

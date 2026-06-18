@@ -13,14 +13,14 @@ import java.util.Random;
 public class TrendingHashtagService {
 
     private static final String TRENDS_URL =
-        "https://trends.google.com/trends/api/dailytrends?hl=en-US&tz=-60&geo=US&ns=15";
+        "https://trends.google.com/trends/api/dailytrends?hl=en-IN&tz=-330&geo=IN&ns=15";
 
     private static final List<String> FALLBACK_TAGS = List.of(
-        "#facts #didyouknow #mindblown #learneveryday #knowledge #science",
-        "#amazingfacts #knowledge #viral #mindblown #curious #education",
-        "#interestingfacts #mindblown #science #psychology #learnmore",
-        "#factsdaily #wow #trending #mindblowing #knowledge #curious",
-        "#learnmore #facts #mindblowing #knowledge #science #viral"
+        "#india #viral #trending #funny #cricket #shorts",
+        "#india #bollywood #viral #trending #facts #fyp",
+        "#cricket #india #viral #trending #funny #shorts",
+        "#india #desi #viral #funny #trending #fyp",
+        "#india #facts #mindblown #viral #trending #shorts"
     );
 
     private final OkHttpClient client;

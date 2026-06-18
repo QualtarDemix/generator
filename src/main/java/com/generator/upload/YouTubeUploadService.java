@@ -26,7 +26,6 @@ public class YouTubeUploadService {
 
     private static final String APPLICATION_NAME = "Generator";
     private static final JacksonFactory JSON_FACTORY = JacksonFactory.getDefaultInstance();
-    private static final String TOKENS_DIR = "./tokens";
     private static final List<String> SCOPES = List.of(
             "https://www.googleapis.com/auth/youtube.upload",
             "https://www.googleapis.com/auth/youtube.readonly"
@@ -34,8 +33,14 @@ public class YouTubeUploadService {
 
     private final YouTube youtube;
 
-    public YouTubeUploadService() throws Exception {
-        Credential credential = authorize();
+    public YouTubeUploadService() throws Exception { this("./tokens"); }
+
+    public YouTubeUploadService(String tokenDir) throws Exception {
+        this(tokenDir, "client_secrets.json");
+    }
+
+    public YouTubeUploadService(String tokenDir, String secretsFile) throws Exception {
+        Credential credential = authorize(tokenDir, secretsFile);
         this.youtube = new YouTube.Builder(
             GoogleNetHttpTransport.newTrustedTransport(),
             JSON_FACTORY,
@@ -49,10 +54,10 @@ public class YouTubeUploadService {
                 .build();
     }
 
-    private Credential authorize() throws Exception {
+    private Credential authorize(String tokenDir, String secretsFile) throws Exception {
         GoogleClientSecrets clientSecrets = GoogleClientSecrets.load(
             JSON_FACTORY,
-            new FileReader("client_secrets.json")
+            new FileReader(secretsFile)
         );
 
         GoogleAuthorizationCodeFlow flow = new GoogleAuthorizationCodeFlow.Builder(
@@ -61,7 +66,7 @@ public class YouTubeUploadService {
             clientSecrets,
             SCOPES
         )
-        .setDataStoreFactory(new FileDataStoreFactory(new File(TOKENS_DIR)))
+        .setDataStoreFactory(new FileDataStoreFactory(new File(tokenDir)))
         .setAccessType("offline")
         .build();
 

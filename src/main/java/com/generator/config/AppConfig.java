@@ -1,6 +1,7 @@
 package com.generator.config;
 
 import java.util.List;
+import java.util.Map;
 
 public class AppConfig {
 
@@ -10,7 +11,7 @@ public class AppConfig {
     public static final String SHORTS_OUTPUT    = MEDIA_DIR + "/shorts_output";
     public static final String UPLOAD_LOG       = MEDIA_DIR + "/upload_log.json";
     public static final String TIKTOK_TOKEN     = MEDIA_DIR + "/tiktok_token.json";
-    public static final String DAILYMOTION_TOKEN = MEDIA_DIR + "/dailymotion_token.json";
+    public static final String WORKERS_CONFIG   = "./workers.json";
 
     // ── Groq (script generation + metadata humanizer) ─────────────────────
     public static final String GROQ_API_KEY  = com.generator.config.Secrets.get("GROQ_API_KEY");
@@ -29,17 +30,35 @@ public class AppConfig {
     public static final String MACOS_VOICE = "Samantha";
     public static final int    VOICE_SPEED = 175;
 
-    // ── Dailymotion ───────────────────────────────────────────────────────
-    public static final String DAILYMOTION_API_KEY    = com.generator.config.Secrets.get("DAILYMOTION_API_KEY");
-    public static final String DAILYMOTION_API_SECRET = "[redacted]";
-    public static final String DAILYMOTION_USERNAME   = "medianeutek@yahoo.com";
-    public static final String DAILYMOTION_PASSWORD   = com.generator.config.Secrets.get("DAILYMOTION_PASSWORD");
-    public static final String DAILYMOTION_CHANNEL_ID = "media_neutek_yahoo";
+    // ── Platform upload limits (shared across all workers) ────────────────
+    public record PlatformConfig(int dailyMax, int perRunMax) {}
 
-    // ── Facebook ─────────────────────────────────────────────────────────
-    public static final String FACEBOOK_PAGE_ID          = "1166888166505609";
-    public static final String FACEBOOK_USER_TOKEN        = "[redacted]";
-    public static final String FACEBOOK_PAGE_ACCESS_TOKEN = com.generator.config.Secrets.get("FACEBOOK_PAGE_ACCESS_TOKEN");
+    public static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
+        "youtube-short",  new PlatformConfig(3,  2),
+        "youtube-video",  new PlatformConfig(2,  1),
+        "instagram-reel", new PlatformConfig(3,  2),
+        "facebook-reel",  new PlatformConfig(3,  2),
+        "facebook-video", new PlatformConfig(2,  1),
+        "dailymotion",    new PlatformConfig(12, 4)
+        // "snapchat",    new PlatformConfig(3,  1)  // disabled — awaiting Snap API allowlisting
+    );
+
+    // Maximum video duration (seconds) for short-form platforms
+    public static final Map<String, Integer> PLATFORM_MAX_SECS = Map.of(
+        "youtube-short",  60,
+        "instagram-reel", 90,
+        "facebook-reel",  60
+    );
+
+    // ── Snapchat ──────────────────────────────────────────────────────────
+    /** App ID from Snap Kit Developer Portal */
+    public static final String SNAPCHAT_APP_ID       = com.generator.config.Secrets.get("SNAPCHAT_APP_ID");
+    /** Snapchat Business API OAuth Client ID */
+    public static final String SNAPCHAT_CLIENT_ID     = com.generator.config.Secrets.get("SNAPCHAT_CLIENT_ID");
+    /** OAuth client secret */
+    public static final String SNAPCHAT_CLIENT_SECRET = com.generator.config.Secrets.get("SNAPCHAT_CLIENT_SECRET");
+    public static final String SNAPCHAT_REDIRECT_URI = "https://cosponsor-subsoil-purr.ngrok-free.dev/api/snapchat/callback";
+    public static final String SNAPCHAT_TOKEN        = MEDIA_DIR + "/snapchat_token.json";
 
     // ── TikTok ────────────────────────────────────────────────────────────
     public static final String TIKTOK_CLIENT_KEY    = com.generator.config.Secrets.get("TIKTOK_CLIENT_KEY");

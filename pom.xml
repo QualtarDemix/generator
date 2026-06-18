@@ -59,6 +59,7 @@
             <artifactId>google-http-client-jackson2</artifactId>
             <version>1.44.1</version>
         </dependency>
+
     </dependencies>
 
     <build>

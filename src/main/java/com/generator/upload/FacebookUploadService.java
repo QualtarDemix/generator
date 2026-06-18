@@ -2,7 +2,6 @@ package com.generator.upload;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.generator.config.AppConfig;
 import okhttp3.*;
 
 import java.io.File;
@@ -14,15 +13,19 @@ public class FacebookUploadService {
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
+    private final String pageId;
+    private final String userToken;
 
-    public FacebookUploadService(OkHttpClient client, ObjectMapper mapper) {
-        this.client = client;
-        this.mapper = mapper;
+    public FacebookUploadService(OkHttpClient client, ObjectMapper mapper, String pageId, String userToken) {
+        this.client    = client;
+        this.mapper    = mapper;
+        this.pageId    = pageId;
+        this.userToken = userToken;
     }
 
     private String getPageToken() throws Exception {
         Request req = new Request.Builder()
-            .url(GRAPH_API_URL + "/" + AppConfig.FACEBOOK_PAGE_ID + "?fields=access_token&access_token=" + AppConfig.FACEBOOK_USER_TOKEN)
+            .url(GRAPH_API_URL + "/" + pageId + "?fields=access_token&access_token=" + userToken)
             .get().build();
         try (Response r = client.newCall(req).execute()) {
             JsonNode json = mapper.readTree(r.body().string());
@@ -53,7 +56,7 @@ public class FacebookUploadService {
                 .build();
 
         Request request = new Request.Builder()
-                .url(GRAPH_API_URL + "/" + AppConfig.FACEBOOK_PAGE_ID + "/videos")
+                .url(GRAPH_API_URL + "/" + pageId + "/videos")
                 .post(multipart)
                 .build();
 
@@ -66,7 +69,7 @@ public class FacebookUploadService {
             JsonNode idNode = json.get("id");
             if (idNode == null) throw new RuntimeException("No video ID in Facebook response: " + raw.substring(0, Math.min(raw.length(), 200)));
             String videoId = idNode.asText();
-            String videoUrl = "https://www.facebook.com/" + AppConfig.FACEBOOK_PAGE_ID + "/videos/" + videoId;
+            String videoUrl = "https://www.facebook.com/" + pageId + "/videos/" + videoId;
             System.out.println("[Facebook] Video uploaded! " + videoUrl);
             return videoUrl;
         }
@@ -79,7 +82,7 @@ public class FacebookUploadService {
         File videoFile = videoPath.toFile();
         long fileSize = videoFile.length();
         String caption = title + "\n\n" + description.substring(0, Math.min(description.length(), 400)) + "\n\n" + hashtags;
-        String reelsUrl = GRAPH_API_URL + "/" + AppConfig.FACEBOOK_PAGE_ID + "/video_reels";
+        String reelsUrl = GRAPH_API_URL + "/" + pageId + "/video_reels";
 
         // Step 1: Initialize upload session
         Request initReq = new Request.Builder()
@@ -134,7 +137,7 @@ public class FacebookUploadService {
             if (json.has("error")) throw new RuntimeException("Reel publish failed: " + json.get("error"));
         }
 
-        String reelUrl = "https://www.facebook.com/" + AppConfig.FACEBOOK_PAGE_ID + "/videos/" + videoId;
+        String reelUrl = "https://www.facebook.com/" + pageId + "/videos/" + videoId;
         System.out.println("[Facebook] Reel uploaded! " + reelUrl);
         return reelUrl;
     }

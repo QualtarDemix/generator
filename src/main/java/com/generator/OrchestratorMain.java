@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.generator.config.AppConfig;
+import com.generator.config.AppConfig.PlatformConfig;
+import com.generator.config.WorkerConfig;
 import com.generator.service.MetadataHumanizerService;
 import com.generator.service.MetadataHumanizerService.HumanizedMeta;
 import com.generator.service.TrendingHashtagService;
@@ -29,26 +31,8 @@ public class OrchestratorMain {
     static final int DELAY_MIN_MS = IS_MANUAL ? 0 : 25_000;
     static final int DELAY_MAX_MS = IS_MANUAL ? 1 : 120_000;
 
-    record PlatformConfig(int dailyMax, int perRunMax) {}
-
-    static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
-        "youtube-short",  new PlatformConfig(3,  2),  // 3 shorts/day — API quota safe
-        "youtube-video",  new PlatformConfig(2,  1),  // 2 regular videos/day — total 5 of 6 quota
-        "instagram-reel", new PlatformConfig(3,  2),  // reels only — no long-form via Graph API
-        "facebook-reel",  new PlatformConfig(3,  2),  // short-form reels
-        "facebook-video", new PlatformConfig(2,  1),  // regular video post
-        "dailymotion",    new PlatformConfig(12, 4)
-    );
-
-    // Maximum video duration (seconds) accepted per platform.
-    // Short-form platforms reject anything over their limit.
-    // Long-form platforms (youtube-video, facebook-video, dailymotion) have no cap here;
-    // Bluesky truncates at re-encode time (175s) so no pre-check needed.
-    static final Map<String, Integer> PLATFORM_MAX_SECS = Map.of(
-        "youtube-short",  60,
-        "instagram-reel", 90,
-        "facebook-reel",  60
-    );
+    static final Map<String, PlatformConfig> PLATFORM_LIMITS  = AppConfig.PLATFORM_LIMITS;
+    static final Map<String, Integer>        PLATFORM_MAX_SECS = AppConfig.PLATFORM_MAX_SECS;
 
     @FunctionalInterface
     interface UploadFn {
@@ -69,30 +53,13 @@ public class OrchestratorMain {
                 .build();
         ObjectMapper mapper = new ObjectMapper();
 
-        YouTubeUploadService     youtube     = new YouTubeUploadService();
-        // MastodonUploadService    mastodon    = new MastodonUploadService(client, mapper);  // disabled — no monetization
-        FacebookUploadService    facebook    = new FacebookUploadService(client, mapper);
-        InstagramUploadService   instagram   = new InstagramUploadService(client, mapper);
-        DailymotionUploadService dailymotion = new DailymotionUploadService(client, mapper);
-        // TiktokUploadService      tiktok      = new TiktokUploadService(client, mapper);
-        // RumbleUploadService      rumble      = new RumbleUploadService();
-        // BlueskyUploadService     bluesky     = new BlueskyUploadService(client, mapper);  // disabled — no monetization
-        // OkRuUploadService        okru        = new OkRuUploadService(client, mapper);  // disabled — Russian audience, no credentials
+        WorkerConfig[] workers = mapper.readValue(new java.io.File(AppConfig.WORKERS_CONFIG), WorkerConfig[].class);
 
         TrendingHashtagService   trending  = new TrendingHashtagService(client, mapper);
         MetadataHumanizerService humanizer = new MetadataHumanizerService(client, mapper);
-        SimpleTracker            tracker   = new SimpleTracker(Path.of(AppConfig.UPLOAD_LOG), mapper);
 
-        Map<String, UploadFn> uploaders = new LinkedHashMap<>();
-        uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
-        uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
-        uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
-        uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
-        uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
-        // uploaders.put("mastodon",    (p, t, d, h) -> mastodon.upload(p, t, d, h));  // disabled — no monetization
-        uploaders.put("dailymotion", (p, t, d, h) -> dailymotion.upload(p, t, d, h));
-        // uploaders.put("bluesky",     (p, t, d, h) -> bluesky.upload(p, t, d, h));   // disabled — no monetization
-        // uploaders.put("okru",        (p, t, d, h) -> okru.upload(p, t, d, h));  // disabled
+        String trendingHashtags = trending.getTrendingHashtags();
+        System.out.println("Trending: " + trendingHashtags + "\n");
 
         // Platforms explicitly requested by the dashboard manual run selector
         Set<String> forcePlatforms = new LinkedHashSet<>();
@@ -100,13 +67,53 @@ public class OrchestratorMain {
         if (!tprop.isEmpty()) {
             for (String p : tprop.split(",")) {
                 String pt = p.trim();
-                if (!pt.isEmpty() && uploaders.containsKey(pt)) forcePlatforms.add(pt);
+                if (!pt.isEmpty()) forcePlatforms.add(pt);
             }
             System.out.println("  Forced platforms: " + forcePlatforms);
         }
 
+        // Run each enabled worker sequentially — each has its own credentials and upload log
+        for (WorkerConfig w : workers) {
+            if (!w.isEnabled()) {
+                System.out.println("\n[SKIP] Worker " + w.id() + " (" + w.name() + ") — disabled");
+                continue;
+            }
+            System.out.println("\n" + "─".repeat(60));
+            System.out.println("  Worker: " + w.id() + " (" + w.name() + ")");
+            System.out.println("─".repeat(60));
+            runWorker(w, client, mapper, humanizer, trendingHashtags, forcePlatforms, rnd);
+        }
+
+        System.out.println("\n" + "=".repeat(60));
+        System.out.println("  All workers done.");
+        System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        System.out.println("=".repeat(60));
+    }
+
+    private static void runWorker(WorkerConfig w, OkHttpClient client, ObjectMapper mapper,
+            MetadataHumanizerService humanizer, String trendingHashtags,
+            Set<String> forcePlatforms, Random rnd) throws Exception {
+
+        YouTubeUploadService     youtube     = new YouTubeUploadService(w.youtube().tokenDir(), w.youtube().resolvedSecretsFile());
+        FacebookUploadService    facebook    = w.facebook() != null && w.facebook().isConfigured()
+                ? new FacebookUploadService(client, mapper, w.facebook().pageId(), w.facebook().userToken()) : null;
+        InstagramUploadService   instagram   = w.instagram() != null && w.instagram().isConfigured()
+                ? new InstagramUploadService(client, mapper, w.instagram().userId(), w.instagram().accessToken()) : null;
+        DailymotionUploadService dailymotion = w.dailymotion() != null && w.dailymotion().isConfigured()
+                ? new DailymotionUploadService(client, mapper, w.dailymotion().apiKey(), w.dailymotion().apiSecret(), w.dailymotion().resolvedTokenFile()) : null;
+
+        // Per-worker upload log — prevents cross-worker dedup (different pages can post same video)
+        SimpleTracker tracker = new SimpleTracker(Path.of(w.uploadLogPath()), mapper);
+
+        Map<String, UploadFn> uploaders = new LinkedHashMap<>();
+        uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+        uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+        if (instagram != null) uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
+        if (facebook    != null) uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
+        if (facebook    != null) uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
+        if (dailymotion != null) uploaders.put("dailymotion",    (p, t, d, h) -> dailymotion.upload(p, t, d, h));
+
         if (FORCE_BUDGET) System.out.println("  ⚡ FORCE_BUDGET=true — daily limits bypassed");
-        // Startup budget snapshot
         System.out.println("  Daily budget:");
         PLATFORM_LIMITS.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(e -> {
             int used = tracker.countToday(e.getKey());
@@ -114,9 +121,6 @@ public class OrchestratorMain {
             String bar = "[" + "#".repeat(used) + ".".repeat(Math.max(0, max - used)) + "]";
             System.out.printf("    %-16s %s %d/%d%n", e.getKey(), bar, used, max);
         });
-
-        String trendingHashtags = trending.getTrendingHashtags();
-        System.out.println("Trending: " + trendingHashtags + "\n");
 
         // ── Pool pre-flight ───────────────────────────────────────────────────
         System.out.println("  Pool check (eligible videos per platform):");
@@ -495,7 +499,7 @@ public class OrchestratorMain {
         private final Path       logFile;
         private final ObjectMapper mapper;
         private ObjectNode       log;
-        private final String     today = LocalDate.now().toString();
+        // NOT a field — always use LocalDate.now() so runs spanning midnight log to the correct date
 
         SimpleTracker(Path logFile, ObjectMapper mapper) throws Exception {
             this.logFile = logFile;
@@ -509,6 +513,7 @@ public class OrchestratorMain {
             if (!log.has("failures"))        log.set("failures",        mapper.createObjectNode());
             if (!log.has("rateLimits"))      log.set("rateLimits",      mapper.createObjectNode());
             if (!log.has("uploadedPostIds")) log.set("uploadedPostIds", mapper.createObjectNode());
+            if (!log.has("runEvents"))       log.set("runEvents",       mapper.createArrayNode());
         }
 
         // Old log entries used "facebook", "instagram", "youtube" before the split.
@@ -567,7 +572,29 @@ public class OrchestratorMain {
         }
 
         int countToday(String platform) {
-            return log.path("daily").path(today).path(platform).asInt(0);
+            return log.path("daily").path(LocalDate.now().toString()).path(platform).asInt(0);
+        }
+
+        int countAll(String platform) {
+            int total = 0;
+            for (JsonNode day : log.path("daily")) total += day.path(platform).asInt(0);
+            return total;
+        }
+
+        /** Append a run event (info/skip/complete) visible in the dashboard log pane. Keeps last 500 entries. */
+        void logEvent(String type, String platform, String message) {
+            try {
+                ArrayNode events = (ArrayNode) log.get("runEvents");
+                ObjectNode e = mapper.createObjectNode();
+                e.put("type",     type);
+                e.put("at",       java.time.Instant.now().toString());
+                if (platform != null && !platform.isEmpty()) e.put("platform", platform);
+                e.put("message",  message);
+                events.add(e);
+                // Keep only the last 500 events
+                while (events.size() > 500) events.remove(0);
+                mapper.writerWithDefaultPrettyPrinter().writeValue(logFile.toFile(), log);
+            } catch (Exception ignored) {}
         }
 
         boolean hasFailed(String videoFile, String platform) {
@@ -640,6 +667,7 @@ public class OrchestratorMain {
                 ((ArrayNode) byPostId.get(postId)).add(pidEntry);
             }
 
+            String today = LocalDate.now().toString();
             ObjectNode daily = (ObjectNode) log.get("daily");
             if (!daily.has(today)) daily.set(today, mapper.createObjectNode());
             ObjectNode dayNode = (ObjectNode) daily.get(today);

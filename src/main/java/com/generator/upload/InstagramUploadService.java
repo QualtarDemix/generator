@@ -5,26 +5,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import okhttp3.*;
 
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 public class InstagramUploadService {
 
-    private static final String IG_USER_ID   = "17841433638931727";
-    private static final String ACCESS_TOKEN = com.generator.config.Secrets.get("ACCESS_TOKEN");
-    private static final String GRAPH_URL    = "https://graph.facebook.com/v21.0";
-    private static final String NGROK_API    = "http://127.0.0.1:4040/api/tunnels";
-    private static final String NGROK_BIN    = "/opt/homebrew/bin/ngrok";
-    private static final int    HTTP_PORT    = 8090;
+    private static final String GRAPH_URL = "https://graph.facebook.com/v21.0";
+    private static final String NGROK_API = "http://127.0.0.1:4040/api/tunnels";
+    private static final String NGROK_BIN = "/opt/homebrew/bin/ngrok";
+    private static final int    HTTP_PORT = 8090;
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
+    private final String userId;
+    private final String accessToken;
 
-    public InstagramUploadService(OkHttpClient client, ObjectMapper mapper) {
-        this.client = client;
-        this.mapper = mapper;
+    public InstagramUploadService(OkHttpClient client, ObjectMapper mapper, String userId, String accessToken) {
+        this.client      = client;
+        this.mapper      = mapper;
+        this.userId      = userId;
+        this.accessToken = accessToken;
     }
 
     /** Backward-compat alias → reel. */
@@ -80,40 +81,33 @@ public class InstagramUploadService {
 
         java.io.File reencoded = reencodeForInstagram(videoPath);
 
-        // Kill any process still holding the port from a previous crashed run
-        try { new ProcessBuilder("fuser", "-k", HTTP_PORT + "/tcp").start().waitFor(); Thread.sleep(500); } catch (Exception ignored) {}
+        // Kill any existing ngrok so we can bind to HTTP_PORT cleanly
+        killExistingNgrok();
 
-        String filename = reencoded.getName();
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(HTTP_PORT), 0);
-        httpServer.createContext("/" + filename, exchange -> {
-            byte[] bytes = Files.readAllBytes(reencoded.toPath());
-            exchange.getResponseHeaders().add("Content-Type", "video/mp4");
+        final java.io.File servedFile = reencoded;
+        httpServer.createContext("/" + reencoded.getName(), exchange -> {
+            byte[] bytes = Files.readAllBytes(servedFile.toPath());
+            exchange.getResponseHeaders().set("Content-Type", "video/mp4");
             exchange.sendResponseHeaders(200, bytes.length);
-            try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+            try (java.io.OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
         });
         httpServer.start();
-        System.out.println("[Instagram] Local HTTP server started on port " + HTTP_PORT);
+        System.out.println("[Instagram] HTTP server started on port " + HTTP_PORT);
 
-        Process ngrokProcess = null;
-        if (!isNgrokRunning()) {
-            System.out.println("[Instagram] Starting ngrok...");
-            ngrokProcess = new ProcessBuilder(NGROK_BIN, "http", String.valueOf(HTTP_PORT))
-                .redirectErrorStream(true)
-                .start();
-            for (int i = 0; i < 20; i++) {
-                Thread.sleep(1500);
-                if (isNgrokRunning()) break;
-            }
-        }
+        Process ngrokProcess = new ProcessBuilder(NGROK_BIN, "http", String.valueOf(HTTP_PORT))
+            .redirectErrorStream(true).start();
+        Thread.sleep(2500); // wait for ngrok to establish tunnel
 
         try {
-            String ngrokUrl = getNgrokUrl() + "/" + filename;
-            System.out.println("[Instagram] Video URL: " + ngrokUrl);
+            String ngrokUrl = getNgrokUrl();
+            String videoUrl = ngrokUrl + "/" + reencoded.getName();
+            System.out.println("[Instagram] Video URL: " + videoUrl);
 
             FormBody.Builder formBuilder = new FormBody.Builder()
-                .add("video_url", ngrokUrl)
+                .add("video_url", videoUrl)
                 .add("caption", caption)
-                .add("access_token", ACCESS_TOKEN);
+                .add("access_token", accessToken);
             if (isReel) {
                 formBuilder.add("media_type", "REELS").add("share_to_feed", "true");
             } else {
@@ -121,7 +115,7 @@ public class InstagramUploadService {
             }
 
             Request containerReq = new Request.Builder()
-                .url(GRAPH_URL + "/" + IG_USER_ID + "/media")
+                .url(GRAPH_URL + "/" + userId + "/media")
                 .post(formBuilder.build())
                 .build();
 
@@ -138,7 +132,7 @@ public class InstagramUploadService {
             for (int i = 0; i < 24; i++) {
                 Thread.sleep(5000);
                 Request statusReq = new Request.Builder()
-                    .url(GRAPH_URL + "/" + containerId + "?fields=status_code,status&access_token=" + ACCESS_TOKEN)
+                    .url(GRAPH_URL + "/" + containerId + "?fields=status_code,status&access_token=" + accessToken)
                     .get().build();
                 try (Response r = client.newCall(statusReq).execute()) {
                     JsonNode json = mapper.readTree(r.body().string());
@@ -150,10 +144,10 @@ public class InstagramUploadService {
             }
 
             Request publishReq = new Request.Builder()
-                .url(GRAPH_URL + "/" + IG_USER_ID + "/media_publish")
+                .url(GRAPH_URL + "/" + userId + "/media_publish")
                 .post(new FormBody.Builder()
                     .add("creation_id", containerId)
-                    .add("access_token", ACCESS_TOKEN)
+                    .add("access_token", accessToken)
                     .build())
                 .build();
 
@@ -172,30 +166,37 @@ public class InstagramUploadService {
 
         } finally {
             httpServer.stop(0);
-            if (ngrokProcess != null) ngrokProcess.destroy();
+            ngrokProcess.destroy();
             reencoded.delete();
-            System.out.println("[Instagram] Local HTTP server stopped.");
+            System.out.println("[Instagram] Server and ngrok stopped.");
         }
     }
 
-    private boolean isNgrokRunning() {
+    private void killExistingNgrok() {
         try {
-            Request req = new Request.Builder().url(NGROK_API).get().build();
-            try (Response r = client.newCall(req).execute()) { return r.isSuccessful(); }
-        } catch (Exception e) { return false; }
+            new ProcessBuilder("pkill", "-f", "ngrok").start().waitFor();
+            Thread.sleep(800);
+        } catch (Exception ignored) {}
     }
 
     private String getNgrokUrl() throws Exception {
-        Request req = new Request.Builder().url(NGROK_API).get().build();
-        try (Response r = client.newCall(req).execute()) {
-            JsonNode json = mapper.readTree(r.body().string());
-            JsonNode tunnels = json.get("tunnels");
-            if (tunnels == null || tunnels.isEmpty()) throw new RuntimeException("No ngrok tunnels found. Is ngrok running?");
-            for (JsonNode tunnel : tunnels) {
-                String url = tunnel.path("public_url").asText();
-                if (url.startsWith("https://")) return url;
-            }
-            return tunnels.get(0).path("public_url").asText();
+        for (int i = 0; i < 10; i++) {
+            try {
+                Request req = new Request.Builder().url(NGROK_API).get().build();
+                try (Response r = client.newCall(req).execute()) {
+                    JsonNode json = mapper.readTree(r.body().string());
+                    JsonNode tunnels = json.get("tunnels");
+                    if (tunnels != null && !tunnels.isEmpty()) {
+                        for (JsonNode tunnel : tunnels) {
+                            String url = tunnel.path("public_url").asText();
+                            if (url.startsWith("https://")) return url;
+                        }
+                        return tunnels.get(0).path("public_url").asText();
+                    }
+                }
+            } catch (Exception ignored) {}
+            Thread.sleep(1000);
         }
+        throw new RuntimeException("ngrok tunnel not available after 10s");
     }
 }
