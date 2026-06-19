@@ -5,6 +5,18 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (41)
+
+### Fix — Color scheme: red only for failures
+
+- Header stats (today/week/all-time/downloads/pool/active): changed from red (#e94560) to white (#e0e0f0)
+- Pool tab big numbers: same fix
+- Live tab platform overview numbers: same fix (platform brand colors applied inline already)
+- Failures count in header: stays red (#ef5350) — it's a failure indicator
+- Removed `Desktop.browse()` auto-open on startup — was randomly opening music app on macOS; URL still printed to console
+
+---
+
 ## 2026-06-19 (40)
 
 ### Feature — Analytics tab in dashboard

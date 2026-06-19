@@ -17,9 +17,7 @@ import com.google.api.client.util.store.FileDataStoreFactory;
 import com.google.api.services.youtube.YouTube;
 import okhttp3.OkHttpClient;
 
-import java.awt.Desktop;
 import java.net.InetSocketAddress;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
@@ -106,7 +104,6 @@ public class DashboardMain {
 
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
-        if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI.create("http://localhost:" + PORT));
     }
 
     // ── HTTP helpers ──────────────────────────────────────────────────────
@@ -944,7 +941,7 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
 .logo span { color: #e94560; }
 .header-stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: 0.78rem; color: #888; }
 .header-stats .hs { display: flex; flex-direction: column; align-items: center; line-height: 1.2; }
-.header-stats .hs b { font-size: 1.1rem; color: #e94560; }
+.header-stats .hs b { font-size: 1.1rem; color: #e0e0f0; }
 .header-stats .hs i { font-size: 0.68rem; color: #555; font-style: normal; }
 .sched-pill { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .sched-dot { width: 8px; height: 8px; border-radius: 50%; }
@@ -1084,7 +1081,7 @@ tr:hover td { background: #111122; }
 .pool-row { display: flex; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .pstat { background: #141428; border-radius: 8px; padding: 10px 16px; flex: 1;
          min-width: 100px; text-align: center; }
-.pstat b { display: block; font-size: 1.4rem; color: #e94560; }
+.pstat b { display: block; font-size: 1.4rem; color: #e0e0f0; }
 .pstat s { font-size: 0.72rem; color: #555; font-style: normal; text-decoration: none; }
 
 /* ── Platform Stats tab ──────────────────────────────────────────────── */
@@ -1127,7 +1124,7 @@ tr:hover td { background: #111122; }
 .live-plat-name { font-size: 1.05rem; font-weight: 700; }
 .live-plat-totals { display: flex; gap: 20px; margin-left: auto; }
 .live-stat { display: flex; flex-direction: column; align-items: center; }
-.live-stat b { font-size: 1.15rem; font-weight: 800; color: #e94560; }
+.live-stat b { font-size: 1.15rem; font-weight: 800; color: #e0e0f0; }
 .live-stat span { font-size: 0.6rem; color: #555; margin-top: 2px; }
 .live-worker-section { margin-bottom: 20px; }
 .live-worker-name { font-size: 0.8rem; font-weight: 700; color: #888; margin-bottom: 10px;
@@ -1203,7 +1200,7 @@ tr:hover td { background: #111122; }
     <div class="hs"><b id="hs-today">-</b><i>today</i></div>
     <div class="hs"><b id="hs-week">-</b><i>this week</i></div>
     <div class="hs"><b id="hs-all">-</b><i>all-time</i></div>
-    <div class="hs"><b id="hs-fail">-</b><i>failures</i></div>
+    <div class="hs"><b id="hs-fail" style="color:#ef5350">-</b><i>failures</i></div>
     <div class="hs"><b id="hs-dl">-</b><i>downloads</i></div>
     <div class="hs"><b id="hs-pool">-</b><i>pool</i></div>
     <div class="hs"><b id="hs-active">-</b><i>active</i></div>
