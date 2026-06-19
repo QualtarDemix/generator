@@ -17,8 +17,8 @@ public class TwitchApiService {
     private static final String CLIENT_ID     = com.generator.config.Secrets.get("TWITCH_CLIENT_ID");
     private static final String CLIENT_SECRET = com.generator.config.Secrets.get("TWITCH_CLIENT_SECRET");
 
-    private static final int TOP_GAMES      = 8;   // top games to pull clips from
-    private static final int CLIPS_PER_GAME = 20;  // clips per game per request
+    private static final int TOP_GAMES      = 20;  // top games — catches BGMI, FreeFire, Valorant when trending
+    private static final int CLIPS_PER_GAME = 15;  // clips per game per request
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;

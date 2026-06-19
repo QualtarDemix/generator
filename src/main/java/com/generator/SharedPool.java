@@ -38,7 +38,7 @@ public class SharedPool {
      */
     public synchronized void reload() {
         available.clear();
-        for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+        for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) continue;
             try {

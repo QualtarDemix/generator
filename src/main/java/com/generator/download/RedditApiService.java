@@ -24,13 +24,21 @@ public class RedditApiService {
     private static final String BASE_URL  = "https://www.reddit.com/r/%s/top.rss?t=day&limit=25";
     private static final String USER_AGENT = "desktop:com.generator.viral-downloader:v1.0 (by /u/Adorable_Sky4261)";
 
-    // Subreddits known to have native v.redd.it video posts
+    // Subreddits ordered by priority for Indian male 18-30 subscriber growth.
+    // Focused on top 4 categories: cricket, comedy/roast-bait, India desi, global viral.
+    // (Haryanvi/Bhojpuri and Bollywood content is sourced via Twitter — barely exists on Reddit)
     private static final List<String> SUBREDDITS = List.of(
-        "nextfuckinglevel", "PublicFreakout",
-        "interestingasfuck", "Unexpected", "maybemaybemaybe",
-        "AnimalsBeingBros", "WatchPeopleDieInside", "funny",
-        // India-focused — high engagement from Indian audience
-        "cricket", "india", "dankinindia", "IndianStreetBets"
+        // #2 Cricket — fastest subscribe trigger in India
+        "cricket", "CricketShitpost",
+        // #3 Comedy / roast-bait — what CarryMinati's audience shares
+        "PublicFreakout", "funny", "facepalm", "WTF",
+        "Unexpected", "maybemaybemaybe", "WatchPeopleDieInside",
+        // India desi — core audience
+        "india", "dankinindia", "IndianStreetBets",
+        // Global viral — Indian youth follows international trends heavily
+        "nextfuckinglevel", "interestingasfuck", "HumansBeingBros",
+        // Sports beyond cricket — growing with Indian males
+        "soccer", "MMA", "SquaredCircle"
     );
 
     // Matches the [link] anchor in RSS HTML content after XML entity decoding

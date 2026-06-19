@@ -153,7 +153,7 @@ public class Main {
         // download run (e.g. the same clip re-posted under a slightly different title).
         java.util.Set<String> seenTitles = loadExistingNormalizedTitles();
 
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
             int maxNeeded = 0;
             String bottleneck = "";
 
@@ -186,6 +186,9 @@ public class Main {
                         .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
             } else if ("twitch".equals(source)) {
                 candidates = new TwitchApiService(client, mapper)
+                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
+            } else if ("twitter".equals(source)) {
+                candidates = new com.generator.download.TwitterApiService(client, mapper)
                         .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
             } else {
                 candidates = new DailymotionApiService(client, mapper)
@@ -321,7 +324,7 @@ public class Main {
     private static void cleanOldVideos() {
         java.time.Instant cutoff = java.time.Instant.now().minus(2, java.time.temporal.ChronoUnit.DAYS);
         int deleted = 0;
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
             java.nio.file.Path dir = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, source);
             if (!java.nio.file.Files.exists(dir)) continue;
             try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {

@@ -5,6 +5,53 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (58)
+
+### Tune — YouTube Shorts daily limit 5 → 4 to avoid quota edge
+
+`AppConfig.java`: `youtube-short` dailyMax 5 → 4, perRunMax 3 → 2. 4 Shorts + 1 video = 8000 units/day, leaves 2000 buffer for retries. Rate-limit backoff already built in — quota error marks platform as rate-limited until midnight PT automatically.
+
+---
+
+## 2026-06-19 (57)
+
+### Focus — Top-4 content for Indian male 18-30, boost YouTube Shorts frequency
+
+**Goal: 1000 YouTube subscribers as fast as possible.**
+
+**Twitter hashtags refocused** on the 4 highest-subscribe-rate categories for Indian male 18-30:
+1. Haryanvi/Bhojpuri dance (`#HaryanviSong`, `#BhojpuriSong`, `#SapnaChoudhary`, `#PranjalDahiya`, `#HaryanviDance`) — #1 private viewership category, billions of views
+2. Cricket (`#IPL`, `#IndVsPak`, `#ViratKohli`, `#cricket`) — fastest subscribe trigger in India
+3. Comedy/roast-bait (`#funny lang:hi`, `#desi`, `#IndianMemes`) — CarryMinati audience shares with friends
+4. Hot Bollywood (`#Bollywood`, `#BollywoodDance`, `#ItemSong`) — massive private viewership
+
+Removed weak hashtags: `#nextfuckinglevel`, `#unexpected`, `#soccer`, `#MMA`, `#FreeFire`, `#BGMI`.
+
+**Reddit subreddits reordered** by priority: cricket first, then comedy/roast-bait, then India desi, then global viral. Dropped `AnimalsBeingBros`, `NatureIsLit` (low priority for this demographic). Kept `soccer`, `MMA`, `SquaredCircle` as secondary sports.
+
+**YouTube Shorts limit: 3 → 5/day per worker** (10 Shorts/day total across 2 workers). YouTube quota = 10K units/day; `videos.insert` = 1600 units; 5 uploads = 8000 units — safe headroom. Regular video cut from 2 → 1/day to preserve quota for Shorts. Shorts drive subscriber growth 4x faster than regular videos for this use case.
+
+**OrchestratorMain** source list updated to include `twitter`.
+
+---
+
+## 2026-06-19 (56)
+
+### Feature — New content sources targeting Indian male 18-30 audience
+
+**Twitter/X source (`TwitterApiService.java`):** new download source using Twitter's web-client guest-token API (no developer account or paid API required). Searches 13 hashtag queries: `#IPL`, `#cricket`, `#IndVsPak`, `#ViratKohli`, `#BGMI`, `#FreeFire`, `#Bollywood`, `#funny lang:hi`, `#desi`, `#nextfuckinglevel`, `#unexpected`, `#soccer`, `#MMA`. Filters for native video tweets only. Gracefully returns empty list if Twitter blocks the guest token — pipeline continues unaffected. yt-dlp downloads `x.com/{user}/status/{id}` URLs natively.
+
+**Reddit subreddit expansion:** 12 → 20 subreddits. Added:
+- Global viral/roast-bait: `facepalm`, `HumansBeingBros`, `WTF`, `NatureIsLit`
+- India cricket: `CricketShitpost`
+- Sports (growing with Indian males): `soccer`, `MMA`, `SquaredCircle`
+
+**Twitch game count:** 8 → 20 top games, 20 → 15 clips/game. Catches BGMI, FreeFire, Valorant when they trend in top 20.
+
+**Wiring:** `twitter` added to source lists in `SharedPool.java`, `Main.java` (downloadViral loop, cleanOldVideos, loadExistingNormalizedTitles). `MediaDownloadService.java` handles `twitter` source via `downloadWithYtDlp`. Source labels and hashtag tags flow through to metadata and dashboard analytics.
+
+---
+
 ## 2026-06-19 (55)
 
 ### Fix — Analytics render crash: Dailymotion `created_time` is Unix timestamp, not ISO string
