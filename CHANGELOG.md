@@ -5,6 +5,23 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (40)
+
+### Feature — Analytics tab in dashboard
+
+New 📈 Analytics tab with scientific performance insights per platform. Data comes from the same `/api/performance` endpoint. Sections per platform (YouTube/Facebook/Instagram):
+- **⏰ Best Hour to Post** — bar chart (0–23h), shows avg views/plays per upload hour, highlights optimal window
+- **📅 Best Day to Post** — avg views by weekday (Mon–Sun)
+- **⚡ View Velocity** — views/day normalised for video age (removes bias from older uploads having more total views)
+- **🎯 Engagement Leaders** — (likes+comments)÷views ratio per video — separates community pull from raw reach
+- **🏷️ Tag Performance** (YouTube only) — avg views of videos using each tag/hashtag; pulled from both YouTube API snippet.tags and our upload log hashtags field
+- **🎭 Genre Breakdown** (YouTube only) — avg views by YouTube category ID
+- **📈 Weekly Trend** — avg views per calendar week with momentum indicator (▲/▼ vs last week)
+
+Backend additions: YouTube video objects now include `categoryId`, `tags[]`, and `hashtags` (from upload log). HTML split into 3 methods to avoid Java 65535-byte string constant limit.
+
+---
+
 ## 2026-06-19 (39)
 
 ### Feature — Live Stats tab in dashboard

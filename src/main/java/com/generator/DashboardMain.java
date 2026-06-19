@@ -646,13 +646,16 @@ public class DashboardMain {
 
                 // ── YouTube ───────────────────────────────────────────
                 List<String> ytIds = new ArrayList<>();
-                Map<String, String> ytTimes = new LinkedHashMap<>();
+                Map<String, String> ytTimes    = new LinkedHashMap<>();
+                Map<String, String> ytHashtags = new LinkedHashMap<>();
                 log.path("uploads").fields().forEachRemaining(e -> {
                     for (JsonNode item : e.getValue()) {
                         if (!item.path("platform").asText("").startsWith("youtube")) continue;
                         String id = extractYouTubeId(item.path("url").asText(""));
-                        if (id != null && !ytTimes.containsKey(id))
+                        if (id != null && !ytTimes.containsKey(id)) {
                             ytTimes.put(id, item.path("uploadedAt").asText(""));
+                            ytHashtags.put(id, item.path("hashtags").asText(""));
+                        }
                         if (id != null && !ytIds.contains(id)) ytIds.add(id);
                     }
                 });
@@ -680,10 +683,18 @@ public class DashboardMain {
                                 vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
                                 if (v.getSnippet() != null) {
                                     vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
+                                    String catId = v.getSnippet().getCategoryId();
+                                    if (catId != null && !catId.isEmpty()) vn.put("categoryId", catId);
+                                    if (v.getSnippet().getTags() != null) {
+                                        ArrayNode tagsNode = mapper.createArrayNode();
+                                        v.getSnippet().getTags().stream().limit(15).forEach(tagsNode::add);
+                                        vn.set("tags", tagsNode);
+                                    }
                                     var th = v.getSnippet().getThumbnails();
                                     if (th != null && th.getMedium() != null) vn.put("thumb", th.getMedium().getUrl());
                                     else if (th != null && th.getDefault() != null) vn.put("thumb", th.getDefault().getUrl());
                                 }
+                                vn.put("hashtags", ytHashtags.getOrDefault(v.getId(), ""));
                                 videos.add(vn);
                                 totViews += views; totLikes += likes; totComments += coms;
                             }
@@ -909,6 +920,10 @@ public class DashboardMain {
     // ── HTML Dashboard ────────────────────────────────────────────────────
 
     private static String dashboardHtml() {
+        return dashHtml1() + dashHtml2() + dashHtml3();
+    }
+
+    private static String dashHtml1() {
         return """
 <!DOCTYPE html>
 <html lang="en">
@@ -1133,6 +1148,36 @@ tr:hover td { background: #111122; }
 .live-eng-bar-fill  { height: 100%; border-radius: 2px; transition: width .4s; }
 .live-empty { color: #444; font-size: 0.82rem; padding: 48px; text-align: center; }
 
+/* ── Analytics tab ───────────────────────────────────────────────────── */
+.ana-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr));
+                gap: 12px; margin-bottom: 22px; }
+.ana-overview-card { background: #141428; border-radius: 12px; padding: 14px 16px;
+                     border: 1px solid #1e1e3a; }
+.ana-ov-name { font-size: 0.8rem; font-weight: 700; color: #666; margin-bottom: 10px;
+               display: flex; align-items: center; gap: 6px; }
+.ana-ov-stats { display: flex; gap: 16px; }
+.ana-ov-stat { display: flex; flex-direction: column; }
+.ana-ov-stat b { font-size: 1.25rem; font-weight: 800; line-height: 1.1; }
+.ana-ov-stat span { font-size: 0.58rem; color: #555; margin-top: 2px; }
+
+.ana-section-title { font-size: 0.82rem; font-weight: 700; color: #888;
+                     display: flex; align-items: center; gap: 6px; margin-bottom: 12px; }
+.ana-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px,1fr));
+            gap: 12px; margin-bottom: 8px; }
+.ana-card { background: #141428; border-radius: 12px; padding: 14px 16px;
+            border: 1px solid #1e1e3a; }
+.ana-card-wide { grid-column: span 2; }
+@media (max-width: 640px) { .ana-card-wide { grid-column: span 1; } }
+.ana-card-title { font-size: 0.8rem; font-weight: 700; color: #ccc; margin-bottom: 2px; }
+.ana-card-sub { font-size: 0.62rem; color: #444; }
+.ana-insight { font-size: 0.68rem; color: #666; margin-top: 6px; }
+.ana-row { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+.ana-label { font-size: 0.63rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+             flex-shrink: 0; }
+.ana-bar-track { flex: 1; height: 5px; background: #1e1e40; border-radius: 3px; overflow: hidden; }
+.ana-bar-fill  { height: 100%; border-radius: 3px; }
+.ana-val { font-size: 0.62rem; text-align: right; flex-shrink: 0; }
+
 /* ── Shared log section ──────────────────────────────────────────────── */
 .log-section { margin-top: 16px; background: #0a0a18; border-radius: 10px;
                border: 1px solid #1a1a30; overflow: hidden; }
@@ -1178,6 +1223,7 @@ tr:hover td { background: #111122; }
   <div class="tab"        data-tab="failures"  onclick="switchTab('failures')">⚠️ Failures</div>
   <div class="tab"        data-tab="platforms" onclick="switchTab('platforms')">📊 Platforms</div>
   <div class="tab"        data-tab="live"      onclick="switchTab('live')">📡 Live</div>
+  <div class="tab"        data-tab="analytics" onclick="switchTab('analytics')">📈 Analytics</div>
 </div>
 
 <div class="content">
@@ -1227,6 +1273,11 @@ tr:hover td { background: #111122; }
     <div class="plat-stats-grid" id="plat-stats-grid"></div>
   </div>
 
+  <!-- Analytics tab -->
+  <div class="panel" id="tab-analytics">
+    <div id="ana-content"><div class="live-empty">Click the tab to load analytics…</div></div>
+  </div>
+
   <!-- Live Stats tab -->
   <div class="panel" id="tab-live">
     <div id="live-content"><div class="live-empty">Click the tab to load analytics…</div></div>
@@ -1272,6 +1323,7 @@ function switchTab(name) {
   if (name === 'failures')  loadFailures();
   if (name === 'platforms') loadPlatformStats();
   if (name === 'live')      loadPerformance();
+  if (name === 'analytics') loadAnalytics();
 }
 
 async function api(path) {
@@ -1742,13 +1794,341 @@ function relTimeAgo(iso) {
   return Math.floor(diff/1440) + 'd ago';
 }
 
-// ── Live Stats ────────────────────────────────────────────────────────
+// ── Analytics ─────────────────────────────────────────────────────────
 function fmtNum(n) {
   if (!n || n === 0) return '0';
   if (n >= 1000000) return (n/1000000).toFixed(1) + 'M';
   if (n >= 1000)    return (n/1000).toFixed(1) + 'K';
   return String(n);
 }
+""";
+    }
+
+    private static String dashHtml2() {
+        return """
+
+async function loadAnalytics() {
+  const container = document.getElementById('ana-content');
+  container.innerHTML = '<div class="live-empty" style="color:#555">Fetching analytics…</div>';
+  const data = await api('/api/performance');
+  if (!data) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to load.</div>'; return; }
+
+  const ytVideos = data.youtube?.flatMap(w => w.videos || []) || [];
+  const fbVideos = data.facebook?.flatMap(w => w.videos || []) || [];
+  const igPosts  = data.instagram?.flatMap(w => w.posts  || []) || [];
+
+  if (!ytVideos.length && !fbVideos.length && !igPosts.length) {
+    container.innerHTML = '<div class="live-empty">No data yet — upload some videos first.</div>';
+    return;
+  }
+
+  // ── Platform totals ──────────────────────────────────────────────────
+  const ytViews = data.youtube?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
+  const ytLikes = data.youtube?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
+  const ytComs  = data.youtube?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
+  const ytEng   = ytViews>0 ? ((ytLikes+ytComs)/ytViews*100).toFixed(2)+'%' : '—';
+
+  const fbViews = data.facebook?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
+  const fbLikes = data.facebook?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
+  const fbEng   = fbViews>0 ? ((fbLikes)/fbViews*100).toFixed(2)+'%' : '—';
+
+  const igPlays = data.instagram?.reduce((s,w)=>s+(w.totalPlays||0),0)||0;
+  const igLikes = data.instagram?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
+  const igComs  = data.instagram?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
+  const igEng   = igPlays>0 ? ((igLikes+igComs)/igPlays*100).toFixed(2)+'%' : '—';
+
+  const html = [];
+
+  // Overview row
+  html.push(`<div class="ana-overview">
+    ${anaOverview('youtube.com','YouTube','#ff0000',fmtNum(ytViews),'total views',ytEng,'eng. rate',fmtNum(ytLikes),'likes')}
+    ${anaOverview('facebook.com','Facebook','#1877f2',fmtNum(fbViews),'total views',fbEng,'eng. rate',fmtNum(fbLikes),'likes')}
+    ${anaOverview('instagram.com','Instagram','#e1306c',fmtNum(igPlays),'total plays',igEng,'eng. rate',fmtNum(igLikes),'likes')}
+  </div>`);
+
+  // ── YouTube sections ─────────────────────────────────────────────────
+  if (ytVideos.length) {
+    html.push(`<div class="ana-section-title"><img src="${FAVICON}youtube.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> YouTube — ${ytVideos.length} videos tracked</div>`);
+    html.push('<div class="ana-grid">');
+    html.push(anaHourChart(ytVideos,'at','views','⏰ Best Hour to Post','#ff0000','avg views by hour of upload (local time)'));
+    html.push(anaDowChart(ytVideos,'at','views','📅 Best Day to Post','#ff7043','avg views by weekday'));
+    html.push(anaVelocity(ytVideos,'views','⚡ View Velocity','#ff0000','views/day since upload — age-normalised performance'));
+    html.push(anaEngRate(ytVideos,'views','🎯 Engagement Leaders','#ff0000','(likes+comments)÷views — audience pull quality'));
+    if (ytVideos.some(v=>v.categoryId)) html.push(anaCategory(ytVideos,'🎭 Genre Breakdown','#ff0000'));
+    if (ytVideos.some(v=>(v.tags&&v.tags.length)||v.hashtags)) html.push(anaTagPerf(ytVideos,'🏷️ Tag Performance','#ff0000'));
+    html.push(anaWeeklyTrend(ytVideos,'at','views','📈 Weekly Trend','#ff0000','avg views of videos uploaded per calendar week'));
+    html.push('</div>');
+  }
+
+  // ── Facebook sections ─────────────────────────────────────────────────
+  if (fbVideos.length) {
+    html.push(`<div class="ana-section-title" style="margin-top:22px"><img src="${FAVICON}facebook.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> Facebook — ${fbVideos.length} videos tracked</div>`);
+    html.push('<div class="ana-grid">');
+    html.push(anaHourChart(fbVideos,'at','views','⏰ Best Hour to Post','#1877f2','avg views by upload hour'));
+    html.push(anaDowChart(fbVideos,'at','views','📅 Best Day to Post','#1565c0','avg views by weekday'));
+    html.push(anaVelocity(fbVideos,'views','⚡ View Velocity','#1877f2','views/day normalised for age'));
+    html.push(anaEngRate(fbVideos,'views','🎯 Engagement Leaders','#1877f2','(likes+comments)÷views'));
+    html.push(anaWeeklyTrend(fbVideos,'at','views','📈 Weekly Trend','#1877f2','avg views per calendar week'));
+    html.push('</div>');
+  }
+
+  // ── Instagram sections ───────────────────────────────────────────────
+  if (igPosts.length) {
+    html.push(`<div class="ana-section-title" style="margin-top:22px"><img src="${FAVICON}instagram.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> Instagram — ${igPosts.length} posts tracked</div>`);
+    html.push('<div class="ana-grid">');
+    html.push(anaHourChart(igPosts,'at','plays','⏰ Best Hour to Post','#e1306c','avg plays by upload hour'));
+    html.push(anaDowChart(igPosts,'at','plays','📅 Best Day to Post','#c2185b','avg plays by weekday'));
+    html.push(anaEngRate(igPosts,'plays','🎯 Engagement Leaders','#e1306c','(likes+comments)÷plays'));
+    html.push(anaWeeklyTrend(igPosts,'at','plays','📈 Weekly Trend','#e1306c','avg plays per calendar week'));
+    html.push('</div>');
+  }
+
+  container.innerHTML = html.join('');
+}
+
+function anaOverview(domain, name, color, v1, l1, v2, l2, v3, l3) {
+  return `<div class="ana-overview-card" style="border-top:3px solid ${color}">
+    <div class="ana-ov-name"><img src="${FAVICON}${domain}" width="13" height="13" style="border-radius:3px"> ${name}</div>
+    <div class="ana-ov-stats">
+      <div class="ana-ov-stat"><b style="color:${color}">${v1}</b><span>${l1}</span></div>
+      <div class="ana-ov-stat"><b>${v2}</b><span>${l2}</span></div>
+      <div class="ana-ov-stat"><b>${v3}</b><span>${l3}</span></div>
+    </div>
+  </div>`;
+}
+
+function anaHourChart(videos, timeField, metricField, title, color, subtitle) {
+  const buckets = Array(24).fill(0).map(()=>({sum:0,n:0}));
+  videos.forEach(v => {
+    if (!v[timeField]) return;
+    const h = new Date(v[timeField]).getHours();
+    buckets[h].sum += (v[metricField]||0); buckets[h].n++;
+  });
+  const avgs = buckets.map(b => b.n>0 ? Math.round(b.sum/b.n) : 0);
+  const maxA = Math.max(1,...avgs);
+  const best = avgs.reduce((bi,v,i) => v>avgs[bi]?i:bi, 0);
+  const bars = avgs.map((avg,h) => {
+    const px  = Math.max(1, Math.round(avg/maxA*54));
+    const hot = h===best && avg>0;
+    const col = hot ? color : avg>0 ? color+'44' : '#1a1a38';
+    const lbl = h%6===0 ? h+'h' : '';
+    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0" title="${h}:00 · ${fmtNum(avg)} avg · ${buckets[h].n} videos">
+      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
+        <div style="width:100%;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+      </div>
+      <div style="font-size:.46rem;color:${hot?color:'#2a2a50'};margin-top:2px">${lbl}</div>
+    </div>`;
+  }).join('');
+  const bestFmt = avgs[best]>0 ? `${best}:00 – ${(best+1)%24}:00` : 'not enough data';
+  return `<div class="ana-card">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="display:flex;align-items:flex-end;gap:1px;margin:10px 0 4px">${bars}</div>
+    <div class="ana-insight">Optimal window → <b style="color:${color}">${bestFmt}</b></div>
+  </div>`;
+}
+
+function anaDowChart(videos, timeField, metricField, title, color, subtitle) {
+  const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const buckets = Array(7).fill(0).map(()=>({sum:0,n:0}));
+  videos.forEach(v => {
+    if (!v[timeField]) return;
+    const d = new Date(v[timeField]).getDay();
+    buckets[d].sum += (v[metricField]||0); buckets[d].n++;
+  });
+  const avgs = buckets.map(b => b.n>0 ? Math.round(b.sum/b.n) : 0);
+  const maxA = Math.max(1,...avgs);
+  const best = avgs.reduce((bi,v,i) => v>avgs[bi]?i:bi, 0);
+  const bars = avgs.map((avg,d) => {
+    const px  = Math.max(1, Math.round(avg/maxA*54));
+    const hot = d===best && avg>0;
+    const col = hot ? color : avg>0 ? color+'44' : '#1a1a38';
+    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1" title="${DAYS[d]}: ${fmtNum(avg)} avg · ${buckets[d].n} videos">
+      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
+        <div style="width:70%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+      </div>
+      <div style="font-size:.56rem;color:${hot?color:'#444'};margin-top:2px">${DAYS[d]}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="display:flex;align-items:flex-end;gap:2px;margin:10px 0 4px">${bars}</div>
+    <div class="ana-insight">Best day → <b style="color:${color}">${avgs[best]>0?DAYS[best]:'not enough data'}</b></div>
+  </div>`;
+}
+
+function anaVelocity(videos, metricField, title, color, subtitle) {
+  const now = Date.now();
+  const ranked = videos
+    .filter(v => v.at && (v[metricField]||0)>0)
+    .map(v => {
+      const ageDays = Math.max(0.5, (now - new Date(v.at).getTime())/86400000);
+      return {...v, velocity: Math.round((v[metricField]||0)/ageDays), ageDays: Math.round(ageDays)};
+    })
+    .sort((a,b) => b.velocity - a.velocity)
+    .slice(0, 8);
+  if (!ranked.length) return '';
+  const maxV = Math.max(1, ranked[0].velocity);
+  const rows = ranked.map((v,i) => {
+    const pct = Math.round(v.velocity/maxV*100);
+    const lbl = (v.title||v.id||'').substring(0,22);
+    const col = i===0 ? color : color+'55';
+    return `<div class="ana-row">
+      <div class="ana-label" style="width:100px;color:${i===0?color:'#666'}" title="${esc(v.title||v.id)}">${esc(lbl)}</div>
+      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
+      <div class="ana-val" style="width:56px;color:${i===0?color:'#555'}">${fmtNum(v.velocity)}/d</div>
+      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">${v.ageDays}d</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card ana-card-wide">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="margin-top:10px">${rows}</div>
+    <div class="ana-insight">Top performer → <b style="color:${color}">${fmtNum(ranked[0].velocity)} ${metricField}/day</b></div>
+  </div>`;
+}
+
+function anaEngRate(videos, denomField, title, color, subtitle) {
+  const ranked = videos
+    .filter(v => (v[denomField]||0)>0)
+    .map(v => {
+      const eng = (v.likes||0)+(v.comments||0);
+      return {...v, engRate: eng/(v[denomField]||1)*100};
+    })
+    .sort((a,b)=>b.engRate-a.engRate)
+    .slice(0,8);
+  if (!ranked.length) return '';
+  const maxR = Math.max(0.01, ranked[0].engRate);
+  const rows = ranked.map((v,i) => {
+    const pct = Math.round(v.engRate/maxR*100);
+    const lbl = (v.title||v.id||'').substring(0,22);
+    const col = i===0?color:color+'55';
+    return `<div class="ana-row">
+      <div class="ana-label" style="width:100px;color:${i===0?color:'#666'}" title="${esc(v.title||v.id)}">${esc(lbl)}</div>
+      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
+      <div class="ana-val" style="width:44px;color:${i===0?color:'#555'}">${v.engRate.toFixed(2)}%</div>
+      <div style="font-size:.55rem;color:#444;flex-shrink:0;width:38px">${fmtNum(v[denomField])} ${denomField.substring(0,4)}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card ana-card-wide">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="margin-top:10px">${rows}</div>
+  </div>`;
+}
+
+function anaTagPerf(videos, title, color) {
+  const tagMap = {};
+  videos.forEach(v => {
+    const metric = v.views||v.plays||0;
+    const tags = [...(v.tags||[]), ...(v.hashtags||'').match(/#?\\w{2,}/g)||[]];
+    const seen = new Set();
+    tags.forEach(t => {
+      const k = t.replace(/^#/,'').toLowerCase();
+      if (k.length<3||seen.has(k)) return; seen.add(k);
+      if (!tagMap[k]) tagMap[k]={sum:0,n:0};
+      tagMap[k].sum+=metric; tagMap[k].n++;
+    });
+  });
+  const ranked = Object.entries(tagMap)
+    .filter(([,v])=>v.n>=1)
+    .map(([k,v])=>({tag:k,avg:Math.round(v.sum/v.n),count:v.n}))
+    .sort((a,b)=>b.avg-a.avg)
+    .slice(0,12);
+  if (!ranked.length) return '';
+  const maxA = Math.max(1,ranked[0].avg);
+  const rows = ranked.map((t,i) => {
+    const pct = Math.round(t.avg/maxA*100);
+    const col = i===0?color:i<3?color+'88':'#2a2a5a';
+    return `<div class="ana-row">
+      <div class="ana-label" style="width:86px;color:${i===0?color:i<3?color+'cc':'#555'}">#${t.tag}</div>
+      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
+      <div class="ana-val" style="width:40px;color:${i===0?color:'#555'}">${fmtNum(t.avg)}</div>
+      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">×${t.count}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card ana-card-wide">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">avg views of videos using each tag — top tag → <b style="color:${color}">#${ranked[0]?.tag||'—'}</b></div>
+    <div style="margin-top:10px">${rows}</div>
+  </div>`;
+}
+
+function anaCategory(videos, title, color) {
+  const CATS = {'1':'Film/Anim','2':'Autos','10':'Music','15':'Pets','17':'Sports',
+    '20':'Gaming','22':'People/Blogs','23':'Comedy','24':'Entertainment',
+    '25':'News','26':'How-to','27':'Education','28':'Science','29':'Nonprofit'};
+  const catMap = {};
+  videos.forEach(v => {
+    const cat = CATS[v.categoryId]||v.categoryId||'Unknown';
+    if (!catMap[cat]) catMap[cat]={sum:0,n:0};
+    catMap[cat].sum+=(v.views||0); catMap[cat].n++;
+  });
+  const ranked = Object.entries(catMap)
+    .map(([k,v])=>({cat:k,avg:Math.round(v.sum/v.n),count:v.n}))
+    .sort((a,b)=>b.avg-a.avg);
+  if (!ranked.length) return '';
+  const maxA = Math.max(1,ranked[0].avg);
+  const rows = ranked.map((t,i) => {
+    const pct = Math.round(t.avg/maxA*100);
+    const col = i===0?color:color+'55';
+    return `<div class="ana-row">
+      <div class="ana-label" style="width:90px;color:${i===0?color:'#666'}">${t.cat}</div>
+      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
+      <div class="ana-val" style="width:40px;color:${i===0?color:'#555'}">${fmtNum(t.avg)}</div>
+      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">×${t.count}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card ana-card-wide">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">avg views by YouTube category — best genre → <b style="color:${color}">${ranked[0]?.cat||'—'}</b></div>
+    <div style="margin-top:10px">${rows}</div>
+  </div>`;
+}
+
+function anaWeeklyTrend(videos, timeField, metricField, title, color, subtitle) {
+  const weekMap = {};
+  videos.forEach(v => {
+    if (!v[timeField]) return;
+    const d = new Date(v[timeField]);
+    const wk = d.getFullYear()+'-W'+String(Math.ceil(((d-new Date(d.getFullYear(),0,1))/86400000+1)/7)).padStart(2,'0');
+    if (!weekMap[wk]) weekMap[wk]={sum:0,n:0};
+    weekMap[wk].sum+=(v[metricField]||0); weekMap[wk].n++;
+  });
+  const weeks = Object.keys(weekMap).sort().slice(-10);
+  if (weeks.length<2) return '';
+  const avgs = weeks.map(w=>Math.round(weekMap[w].sum/weekMap[w].n));
+  const maxA = Math.max(1,...avgs);
+  const trend = avgs.length>=2 ? avgs[avgs.length-1]-avgs[avgs.length-2] : 0;
+  const bars = weeks.map((wk,i) => {
+    const avg = avgs[i];
+    const px = Math.max(1,Math.round(avg/maxA*54));
+    const isLast = i===avgs.length-1;
+    const col = isLast?color:color+'44';
+    const lbl = wk.split('-W')[1];
+    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0" title="${wk}: ${fmtNum(avg)} avg · ${weekMap[wk].n} videos">
+      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
+        <div style="width:80%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+      </div>
+      <div style="font-size:.5rem;color:${isLast?color:'#2a2a50'};margin-top:2px">W${lbl}</div>
+    </div>`;
+  }).join('');
+  const trendStr = trend>0 ? `▲ +${fmtNum(trend)} vs last week` : trend<0 ? `▼ ${fmtNum(Math.abs(trend))} vs last week` : '→ flat';
+  const trendCol = trend>0?'#4caf50':trend<0?'#ef5350':'#888';
+  return `<div class="ana-card">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="display:flex;align-items:flex-end;gap:2px;margin:10px 0 4px">${bars}</div>
+    <div class="ana-insight">Momentum → <b style="color:${trendCol}">${trendStr}</b></div>
+  </div>`;
+}
+
+""";
+    }
+
+    private static String dashHtml3() {
+        return """
 
 async function loadPerformance() {
   const container = document.getElementById('live-content');
