@@ -1145,6 +1145,22 @@ tr:hover td { background: #111122; }
 .live-eng-bar-fill  { height: 100%; border-radius: 2px; transition: width .4s; }
 .live-empty { color: #444; font-size: 0.82rem; padding: 48px; text-align: center; }
 
+/* ── Analytics inner tabs ────────────────────────────────────────────── */
+.ana-inner-tab-bar { display: flex; gap: 2px; margin-bottom: 14px; border-bottom: 1px solid #1e1e36; }
+.ana-inner-tab { padding: 7px 16px; cursor: pointer; font-size: 0.8rem; color: #555;
+                 border-bottom: 2px solid transparent; user-select: none; transition: color .2s;
+                 display: flex; align-items: center; gap: 5px; }
+.ana-inner-tab:hover { color: #aaa; }
+.ana-inner-tab.active { color: #e0e0f0; border-bottom-color: #e0e0f0; }
+.ana-refresh-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.ana-load-btn { padding: 8px 18px; border-radius: 8px; border: 1px solid #2a2a5a; background: #141428;
+                color: #aaa; cursor: pointer; font-size: 0.8rem; font-weight: 600; }
+.ana-load-btn:hover { border-color: #4a4a8a; color: #e0e0f0; }
+.ana-refresh-btn { padding: 5px 12px; border-radius: 6px; border: 1px solid #2a2a5a; background: transparent;
+                   color: #666; cursor: pointer; font-size: 0.75rem; }
+.ana-refresh-btn:hover { color: #aaa; border-color: #4a4a8a; }
+.ana-fetched-at { font-size: 0.65rem; color: #333; }
+
 /* ── Analytics tab ───────────────────────────────────────────────────── */
 .ana-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr));
                 gap: 12px; margin-bottom: 22px; }
@@ -1804,11 +1820,46 @@ function fmtNum(n) {
     private static String dashHtml2() {
         return """
 
-async function loadAnalytics() {
+let _anaData     = null;
+let _anaTab      = 'yt';
+let _anaFetchedAt = null;
+
+function loadAnalytics() {
   const container = document.getElementById('ana-content');
-  container.innerHTML = '<div class="live-empty" style="color:#555">Fetching analytics…</div>';
-  const data = await api('/api/performance');
-  if (!data) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to load.</div>'; return; }
+  if (!_anaData) {
+    // Don't auto-fetch — show a load button
+    container.innerHTML = `<div style="padding:40px;text-align:center">
+      <button class="ana-load-btn" onclick="fetchAnalytics()">Load Analytics</button>
+      <div style="font-size:.68rem;color:#444;margin-top:10px">Pulls live data from YouTube / Facebook / Instagram APIs</div>
+    </div>`;
+    return;
+  }
+  renderAnaTab(_anaTab);
+}
+
+async function fetchAnalytics() {
+  const container = document.getElementById('ana-content');
+  container.innerHTML = '<div class="live-empty" style="color:#555">Fetching from platform APIs…</div>';
+  _anaData = await api('/api/performance');
+  if (!_anaData) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to load.</div>'; return; }
+  _anaFetchedAt = new Date();
+  renderAnaTab(_anaTab);
+}
+
+function refreshAnalytics() {
+  _anaData = null;
+  fetchAnalytics();
+}
+
+function switchAnaTab(name) {
+  _anaTab = name;
+  document.querySelectorAll('.ana-inner-tab').forEach(t => t.classList.toggle('active', t.dataset.at === name));
+  document.querySelectorAll('.ana-inner-panel').forEach(p => p.style.display = p.dataset.ap === name ? '' : 'none');
+}
+
+function renderAnaTab(activeTab) {
+  const data = _anaData;
+  const container = document.getElementById('ana-content');
 
   const ytVideos = data.youtube?.flatMap(w => w.videos || []) || [];
   const fbVideos = data.facebook?.flatMap(w => w.videos || []) || [];
@@ -1819,68 +1870,75 @@ async function loadAnalytics() {
     return;
   }
 
-  // ── Platform totals ──────────────────────────────────────────────────
+  // ── Totals ───────────────────────────────────────────────────────────
   const ytViews = data.youtube?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
   const ytLikes = data.youtube?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
   const ytComs  = data.youtube?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
   const ytEng   = ytViews>0 ? ((ytLikes+ytComs)/ytViews*100).toFixed(2)+'%' : '—';
-
   const fbViews = data.facebook?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
   const fbLikes = data.facebook?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
   const fbEng   = fbViews>0 ? ((fbLikes)/fbViews*100).toFixed(2)+'%' : '—';
-
   const igPlays = data.instagram?.reduce((s,w)=>s+(w.totalPlays||0),0)||0;
   const igLikes = data.instagram?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
   const igComs  = data.instagram?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
   const igEng   = igPlays>0 ? ((igLikes+igComs)/igPlays*100).toFixed(2)+'%' : '—';
 
-  const html = [];
+  // ── Inner tab bar ────────────────────────────────────────────────────
+  const tabs = [
+    ytVideos.length ? {id:'yt', icon: FAVICON+'youtube.com',   label:'YouTube',   n:ytVideos.length} : null,
+    fbVideos.length ? {id:'fb', icon: FAVICON+'facebook.com',  label:'Facebook',  n:fbVideos.length} : null,
+    igPosts.length  ? {id:'ig', icon: FAVICON+'instagram.com', label:'Instagram', n:igPosts.length}  : null,
+  ].filter(Boolean);
+  if (!tabs.find(t=>t.id===activeTab)) activeTab = tabs[0]?.id || 'yt';
 
-  // Overview row
-  html.push(`<div class="ana-overview">
-    ${anaOverview('youtube.com','YouTube','#ff0000',fmtNum(ytViews),'total views',ytEng,'eng. rate',fmtNum(ytLikes),'likes')}
-    ${anaOverview('facebook.com','Facebook','#1877f2',fmtNum(fbViews),'total views',fbEng,'eng. rate',fmtNum(fbLikes),'likes')}
-    ${anaOverview('instagram.com','Instagram','#e1306c',fmtNum(igPlays),'total plays',igEng,'eng. rate',fmtNum(igLikes),'likes')}
-  </div>`);
+  const tabBar = tabs.map(t =>
+    `<div class="ana-inner-tab${t.id===activeTab?' active':''}" data-at="${t.id}" onclick="switchAnaTab('${t.id}')">
+      <img src="${t.icon}" width="13" height="13" style="border-radius:3px;vertical-align:middle"> ${t.label}
+      <span style="font-size:.6rem;color:#444;margin-left:3px">${t.n}</span>
+    </div>`
+  ).join('');
 
-  // ── YouTube sections ─────────────────────────────────────────────────
-  if (ytVideos.length) {
-    html.push(`<div class="ana-section-title"><img src="${FAVICON}youtube.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> YouTube — ${ytVideos.length} videos tracked</div>`);
-    html.push('<div class="ana-grid">');
-    html.push(anaHourChart(ytVideos,'at','views','⏰ Best Hour to Post','#ff0000','avg views by hour of upload (local time)'));
-    html.push(anaDowChart(ytVideos,'at','views','📅 Best Day to Post','#ff7043','avg views by weekday'));
-    html.push(anaVelocity(ytVideos,'views','⚡ View Velocity','#ff0000','views/day since upload — age-normalised performance'));
-    html.push(anaEngRate(ytVideos,'views','🎯 Engagement Leaders','#ff0000','(likes+comments)÷views — audience pull quality'));
-    if (ytVideos.some(v=>v.categoryId)) html.push(anaCategory(ytVideos,'🎭 Genre Breakdown','#ff0000'));
-    if (ytVideos.some(v=>(v.tags&&v.tags.length)||v.hashtags)) html.push(anaTagPerf(ytVideos,'🏷️ Tag Performance','#ff0000'));
-    html.push(anaWeeklyTrend(ytVideos,'at','views','📈 Weekly Trend','#ff0000','avg views of videos uploaded per calendar week'));
-    html.push('</div>');
+  // ── Platform panels ──────────────────────────────────────────────────
+  function platPanel(id, videos, metricField, color1, color2, hasTagData, hasCat) {
+    const cards = [
+      anaHourChart(videos,'at',metricField,'⏰ Best Hour to Post',color1,'avg '+metricField+' by upload hour (local time)'),
+      anaDowChart(videos,'at',metricField,'📅 Best Day to Post',color2,'avg '+metricField+' by weekday'),
+      anaWeeklyTrend(videos,'at',metricField,'📈 Weekly Trend',color1,'avg '+metricField+' per calendar week — momentum'),
+      anaVelocity(videos,metricField,'⚡ View Velocity',color1,metricField+'/day since upload — age-normalised'),
+      anaEngRate(videos,metricField,'🎯 Engagement Leaders',color1,'(likes+comments)÷'+metricField+' — audience pull'),
+      hasCat   ? anaCategory(ytVideos,'🎭 Genre Breakdown',color1)   : '',
+      hasTagData ? anaTagPerf(videos,'🏷️ Tag Performance',color1)    : '',
+      hasTagData ? anaTitleWords(videos,metricField,'📝 Title Keywords',color1) : '',
+      anaTitleLength(videos,metricField,'📏 Title Length vs '+metricField,color1),
+    ].filter(Boolean).join('');
+    return `<div class="ana-inner-panel" data-ap="${id}" style="display:${id===activeTab?'':'none'}">
+      <div class="ana-grid">${cards}</div>
+    </div>`;
   }
 
-  // ── Facebook sections ─────────────────────────────────────────────────
-  if (fbVideos.length) {
-    html.push(`<div class="ana-section-title" style="margin-top:22px"><img src="${FAVICON}facebook.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> Facebook — ${fbVideos.length} videos tracked</div>`);
-    html.push('<div class="ana-grid">');
-    html.push(anaHourChart(fbVideos,'at','views','⏰ Best Hour to Post','#1877f2','avg views by upload hour'));
-    html.push(anaDowChart(fbVideos,'at','views','📅 Best Day to Post','#1565c0','avg views by weekday'));
-    html.push(anaVelocity(fbVideos,'views','⚡ View Velocity','#1877f2','views/day normalised for age'));
-    html.push(anaEngRate(fbVideos,'views','🎯 Engagement Leaders','#1877f2','(likes+comments)÷views'));
-    html.push(anaWeeklyTrend(fbVideos,'at','views','📈 Weekly Trend','#1877f2','avg views per calendar week'));
-    html.push('</div>');
-  }
+  const panels = [
+    ytVideos.length ? platPanel('yt', ytVideos, 'views', '#ff0000', '#ff7043', ytVideos.some(v=>(v.tags?.length||0)+(v.hashtags?.length||0)>0), ytVideos.some(v=>v.categoryId)) : '',
+    fbVideos.length ? platPanel('fb', fbVideos, 'views', '#1877f2', '#1565c0', false, false) : '',
+    igPosts.length  ? platPanel('ig', igPosts,  'plays', '#e1306c', '#c2185b', false, false) : '',
+  ].join('');
 
-  // ── Instagram sections ───────────────────────────────────────────────
-  if (igPosts.length) {
-    html.push(`<div class="ana-section-title" style="margin-top:22px"><img src="${FAVICON}instagram.com" width="14" height="14" style="border-radius:3px;vertical-align:middle"> Instagram — ${igPosts.length} posts tracked</div>`);
-    html.push('<div class="ana-grid">');
-    html.push(anaHourChart(igPosts,'at','plays','⏰ Best Hour to Post','#e1306c','avg plays by upload hour'));
-    html.push(anaDowChart(igPosts,'at','plays','📅 Best Day to Post','#c2185b','avg plays by weekday'));
-    html.push(anaEngRate(igPosts,'plays','🎯 Engagement Leaders','#e1306c','(likes+comments)÷plays'));
-    html.push(anaWeeklyTrend(igPosts,'at','plays','📈 Weekly Trend','#e1306c','avg plays per calendar week'));
-    html.push('</div>');
-  }
+  // ── Overview strip ───────────────────────────────────────────────────
+  const overview = `<div class="ana-overview">
+    ${ytVideos.length ? anaOverview('youtube.com','YouTube','#ff0000',fmtNum(ytViews),'views',ytEng,'eng.rate',fmtNum(ytLikes),'likes') : ''}
+    ${fbVideos.length ? anaOverview('facebook.com','Facebook','#1877f2',fmtNum(fbViews),'views',fbEng,'eng.rate',fmtNum(fbLikes),'likes') : ''}
+    ${igPosts.length  ? anaOverview('instagram.com','Instagram','#e1306c',fmtNum(igPlays),'plays',igEng,'eng.rate',fmtNum(igLikes),'likes') : ''}
+  </div>`;
 
-  container.innerHTML = html.join('');
+  const fetchedStr = _anaFetchedAt
+    ? 'fetched ' + _anaFetchedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
+    : '';
+  container.innerHTML = `<div class="ana-refresh-bar">
+      <button class="ana-refresh-btn" onclick="refreshAnalytics()">🔄 Refresh</button>
+      <span class="ana-fetched-at">${fetchedStr}</span>
+    </div>`
+    + overview
+    + `<div class="ana-inner-tab-bar">${tabBar}</div>`
+    + panels;
 }
 
 function anaOverview(domain, name, color, v1, l1, v2, l2, v3, l3) {
@@ -2118,6 +2176,88 @@ function anaWeeklyTrend(videos, timeField, metricField, title, color, subtitle) 
     <div class="ana-card-sub">${subtitle}</div>
     <div style="display:flex;align-items:flex-end;gap:2px;margin:10px 0 4px">${bars}</div>
     <div class="ana-insight">Momentum → <b style="color:${trendCol}">${trendStr}</b></div>
+  </div>`;
+}
+
+// Title keyword frequency — which words appear most in top-half performers?
+function anaTitleWords(videos, metricField, title, color) {
+  if (!videos.length) return '';
+  const STOPWORDS = new Set(['the','a','an','and','or','of','to','in','is','it','on','for','with','this','that','at','by','from','are','was','be','as','but','not','what','how','my','your','our','you','its','we','i','he','she','they','when','will','get','all','can','do','has','have','had','his','her','their','just','like','so','up','out','one','if','me','new','most','than','now','very','been','more','no','about','which','into','some','would','there','after','also','who']);
+  const med = videos.map(v=>v[metricField]||0).sort((a,b)=>a-b);
+  const midVal = med[Math.floor(med.length/2)]||0;
+  const topVideos = videos.filter(v=>(v[metricField]||0)>=midVal);
+  const botVideos = videos.filter(v=>(v[metricField]||0)<midVal);
+
+  function wordFreq(vids) {
+    const freq = {};
+    vids.forEach(v => {
+      (v.title||'').toLowerCase().replace(/[^a-z0-9 ]/g,'').split(/ +/).forEach(w => {
+        if (w.length>2 && !STOPWORDS.has(w)) freq[w]=(freq[w]||0)+1;
+      });
+    });
+    return freq;
+  }
+  const topF = wordFreq(topVideos);
+  const botF = wordFreq(botVideos);
+
+  // Score = appears in top × 2, penalise if appears in bottom too
+  const words = Object.keys(topF).map(w => ({
+    w, top: topF[w], bot: botF[w]||0,
+    score: (topF[w]||0)*2 - (botF[w]||0)
+  })).filter(x=>x.top>0).sort((a,b)=>b.score-a.score).slice(0,12);
+
+  if (!words.length) return '';
+  const maxS = Math.max(1, words[0].score);
+  const rows = words.map((x,i) => {
+    const pct = Math.max(2, Math.round(x.score/maxS*100));
+    const col = i===0?color:i<4?color+'99':'#2a2a5a';
+    return `<div class="ana-row">
+      <div class="ana-label" style="width:80px;color:${i<3?color:'#666'}">${x.w}</div>
+      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
+      <div class="ana-val" style="width:28px;color:${i<3?color:'#555'}">×${x.top}</div>
+      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:30px">bot×${x.bot}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card ana-card-wide">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">words overrepresented in top-half performers — bot× shows how often in low performers</div>
+    <div style="margin-top:10px">${rows}</div>
+    <div class="ana-insight">Power word → <b style="color:${color}">${words[0]?.w||'—'}</b></div>
+  </div>`;
+}
+
+// Title length vs metric — do short or long titles win?
+function anaTitleLength(videos, metricField, title, color) {
+  const buckets = [
+    {label:'0–30',  min:0,  max:30},
+    {label:'31–50', min:31, max:50},
+    {label:'51–70', min:51, max:70},
+    {label:'71–100',min:71, max:100},
+    {label:'100+',  min:101,max:9999},
+  ].map(b => {
+    const grp = videos.filter(v=>{const l=(v.title||'').length; return l>=b.min&&l<=b.max;});
+    const avg = grp.length ? Math.round(grp.reduce((s,v)=>s+(v[metricField]||0),0)/grp.length) : 0;
+    return {...b, avg, count:grp.length};
+  }).filter(b=>b.count>0);
+  if (buckets.length<2) return '';
+  const maxA = Math.max(1,...buckets.map(b=>b.avg));
+  const best = buckets.reduce((bi,b,i)=>b.avg>buckets[bi].avg?i:bi,0);
+  const bars = buckets.map((b,i) => {
+    const px = Math.max(1,Math.round(b.avg/maxA*54));
+    const hot = i===best;
+    const col = hot?color:color+'44';
+    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1" title="${b.label} chars: ${fmtNum(b.avg)} avg · ${b.count} videos">
+      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
+        <div style="width:70%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+      </div>
+      <div style="font-size:.5rem;color:${hot?color:'#444'};margin-top:2px;text-align:center">${b.label}</div>
+    </div>`;
+  }).join('');
+  return `<div class="ana-card">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">avg ${metricField} grouped by title character length</div>
+    <div style="display:flex;align-items:flex-end;gap:3px;margin:10px 0 4px">${bars}</div>
+    <div class="ana-insight">Sweet spot → <b style="color:${color}">${buckets[best]?.label} chars</b> (${fmtNum(buckets[best]?.avg)} avg)</div>
   </div>`;
 }
 

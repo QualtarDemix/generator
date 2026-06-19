@@ -5,6 +5,20 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (42)
+
+### Feature — Analytics tab: platform sub-tabs, title analysis, load/refresh control
+
+- Platform sections (YouTube / Facebook / Instagram) are now inner tabs — not stacked vertically
+- Analytics are NOT auto-fetched on tab open: shows "Load Analytics" button instead; data cached after first load
+- Refresh button (🔄) shown in top bar with "fetched at" timestamp; clears cache and re-fetches
+- New cards (all platforms): **📏 Title Length vs views** — avg views grouped by title length bucket (0–30 / 31–50 / 51–70 / 71–100 / 100+), highlights sweet spot
+- New card (YouTube): **📝 Title Keywords** — extracts words from top-half vs bottom-half performers, ranks words overrepresented in top performers vs bottom (score = top×2 − bottom), shows "power word"
+- Added CSS for inner tab bar (`.ana-inner-tab-bar`, `.ana-inner-tab`)
+- Red only for failures fix applied to header stats, pool numbers, live overview stat numbers
+
+---
+
 ## 2026-06-19 (41)
 
 ### Fix — Color scheme: red only for failures
