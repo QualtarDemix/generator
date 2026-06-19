@@ -1725,13 +1725,13 @@ async function pollWorkerStatus() {
 }
 
 function ts() { return new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
-async function runWorker(id)     { updateWorkerLog(id,`[${ts()}] ▶ Run triggered`,'lok');  await api('/api/worker/'+id+'/run');   loadWorkers(); }
-async function forceWorker(id)   { updateWorkerLog(id,`[${ts()}] ⚡ Force run — budget bypassed`,'lwrn'); await api('/api/worker/'+id+'/force'); loadWorkers(); }
+async function runWorker(id)   { switchTab('workers'); switchLogTab(id); updateWorkerLog(id,`[${ts()}] ▶ Run triggered`,'lok');          await api('/api/worker/'+id+'/run');   loadWorkers(); }
+async function forceWorker(id) { switchTab('workers'); switchLogTab(id); updateWorkerLog(id,`[${ts()}] ⚡ Force run — budget bypassed`,'lwrn'); await api('/api/worker/'+id+'/force'); loadWorkers(); }
 async function stopWorker(id)    { updateWorkerLog(id,`[${ts()}] ⏹ Stop requested`,'lwrn'); await api('/api/worker/'+id+'/stop');  loadWorkers(); }
 async function disableWorker(id) { await api('/api/worker/'+id+'/disable'); updateWorkerLog(id,`[${ts()}] ⊘ Thread disabled — scheduler will skip until re-enabled`,'lwrn'); loadWorkers(); }
 async function enableWorker(id)  { await api('/api/worker/'+id+'/enable');  updateWorkerLog(id,`[${ts()}] ✓ Thread enabled — will run on next scheduled interval`,'lok');  loadWorkers(); }
 async function toggleWorker(id, enabled) { if (enabled) await enableWorker(id); else await disableWorker(id); }
-async function runAll()          { await api('/api/run/all');  loadWorkers(); }
+async function runAll()          { switchTab('workers'); await api('/api/run/all'); loadWorkers(); }
 async function stopAll()         { await api('/api/run/stop'); loadWorkers(); }
 
 // ── Uploads ──────────────────────────────────────────────────────────

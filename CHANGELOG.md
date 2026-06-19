@@ -5,6 +5,62 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (65)
+
+### Config — worker3 Facebook wired up (Percolatores page)
+
+`workers.json`: worker3 facebook pageId set to `1116857124851730` (page "Percolatores") with page access token. Note: 61590943565189 is the personal profile, not a page.
+
+---
+
+## 2026-06-19 (64)
+
+### Config — worker3 Facebook reverted to empty (wrong page)
+
+`workers.json`: worker3 facebook pageId/userToken cleared. Will add Percolator page (61590943565189) directly once account restriction lifts.
+
+---
+
+## 2026-06-19 (63)
+
+### Config — worker3 Facebook page wired up (Percolatores)
+
+`workers.json`: worker3 facebook pageId set to `1116857124851730` (page "Percolatores") and page access token added via Media Neutek app.
+
+---
+
+## 2026-06-19 (62)
+
+### Behaviour — Use original source metadata; no Groq rewrites
+
+`MetadataHumanizerService.java`: Removed all Groq API calls. `humanize()` now passes through original title, description, and hashtags unchanged. Fills in only if completely missing — title defaults to "video", description defaults to title, hashtags default to trending. No more API latency per upload.
+
+---
+
+## 2026-06-19 (61)
+
+### Config — worker3 Dailymotion credentials updated (new app)
+
+`workers.json`: worker3 dailymotion apiKey/apiSecret replaced with new app credentials that have `http://localhost:8889` as allowed redirect URI.
+
+---
+
+## 2026-06-19 (60)
+
+### Config — Dailymotion credentials added for worker3 (Percolator)
+
+`workers.json`: worker3 dailymotion `apiKey` and `apiSecret` set. Token file remains `./media/dailymotion_token_worker3.json` (generated on first run).
+
+---
+
+## 2026-06-19 (59)
+
+### UX — Run/Force run auto-switches to Threads tab and opens that worker's log
+
+`DashboardMain.java`: `runWorker()` and `forceWorker()` now call `switchTab('workers')` + `switchLogTab(id)` before triggering the run, so the log pane for that worker opens immediately. `runAll()` switches to the Threads tab automatically.
+
+---
+
 ## 2026-06-19 (58)
 
 ### Tune — YouTube Shorts daily limit 5 → 4 to avoid quota edge
