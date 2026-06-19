@@ -14,6 +14,18 @@ mvn clean package
 ./run.sh dashboard   # web dashboard at http://localhost:9090
 ```
 
+### Dashboard tabs
+| Tab | What it shows |
+|-----|---------------|
+| 🖥 Threads | Per-worker status, platform budget bars (green=ok, blue=full, red=fail, amber=overload), run controls |
+| ⬆ Uploads | All uploads grouped by date with thumbnails |
+| 📦 Pool | Downloaded videos on disk, upload status per file |
+| 📜 History | Per-video cross-platform upload history |
+| ⚠️ Failures | All failed uploads with error messages |
+| 📊 Platforms | Per-platform upload counts, 7-day sparkbar, worker breakdown, success rate |
+| 📡 Live | Real platform data: top videos with thumbnails, views/likes/plays from YouTube/Facebook/Instagram APIs |
+| 📈 Analytics | Scientific insights: best hour/day to post, view velocity, engagement rate, tag performance, genre breakdown, weekly trend |
+
 ---
 
 ## Architecture
@@ -71,12 +83,13 @@ India-focused (added for Indian audience targeting): `cricket`, `india`, `dankin
 - Simple REST API, no complex OAuth
 - **Earnings**: $50–150/month at scale
 
-### Instagram — BUILT, INACTIVE (commented out)
+### Instagram — ACTIVE (worker2 / Lazy Ninja only)
 - Uses local HTTP server + ngrok on port 8090 to serve video for container URL
 - ngrok kills existing process on port conflict before starting
-- Commented out in OrchestratorMain and AccountWorker — needs a clean test run
+- worker2 (`lazyninja111`): userId `17841412838320363`, page access token from Lazy Ninja FB page
+- worker1 (Media Neutek): Instagram credentials not set — disabled via empty `userId`/`accessToken`
+- Permalink fetched post-publish via `/{mediaId}?fields=permalink` (numeric ID is not a valid URL)
 - **Earnings**: too low to prioritize — Reels bonus is invite-only, most accounts earn almost nothing
-- **Status**: waiting for stable ngrok setup before re-enabling
 
 ### TikTok — PENDING REVIEW
 - App submitted for review multiple times
