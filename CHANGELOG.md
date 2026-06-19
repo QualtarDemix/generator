@@ -5,6 +5,14 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (39)
+
+### Feature — Live Stats tab in dashboard
+
+New 📡 Live tab showing real platform analytics fetched live from YouTube/Facebook/Instagram APIs. Each platform section shows: aggregate totals (views/likes/comments/plays) in platform colour, per-worker blocks with top-10 videos sorted by views/engagement, engagement bars, and thumbnails. Data from `/api/performance` endpoint which calls YouTube Data API v3 (Google OAuth), Facebook Graph API (page videos), and Instagram Graph API (media insights). Also fixed: `.ps-big` all-time count in Platforms tab was red (#e94560) — changed to white (#e0e0f0). Red is now only used for failures.
+
+---
+
 ## 2026-06-19 (38)
 
 ### Feature — Platform Stats tab in dashboard

@@ -8,6 +8,13 @@ import com.generator.config.AppConfig;
 import com.generator.config.WorkerConfig;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.google.api.client.auth.oauth2.Credential;
+import com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeFlow;
+import com.google.api.client.googleapis.auth.oauth2.GoogleClientSecrets;
+import com.google.api.client.googleapis.javanet.GoogleNetHttpTransport;
+import com.google.api.client.json.gson.GsonFactory;
+import com.google.api.client.util.store.FileDataStoreFactory;
+import com.google.api.services.youtube.YouTube;
 import okhttp3.OkHttpClient;
 
 import java.awt.Desktop;
@@ -33,6 +40,7 @@ public class DashboardMain {
     private static WorkerScheduler     scheduler;
     private static SharedPool          pool;
     private static ObjectMapper        mapper;
+    private static WorkerConfig[]      workerConfigs;
 
     // ── Startup ───────────────────────────────────────────────────────────
 
@@ -41,6 +49,7 @@ public class DashboardMain {
 
         WorkerConfig[] configs = mapper.readValue(
                 new java.io.File(AppConfig.WORKERS_CONFIG), WorkerConfig[].class);
+        workerConfigs = configs;
 
         OkHttpClient client = new OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(30))
@@ -70,6 +79,7 @@ public class DashboardMain {
         server.createContext("/api/downloads",     ex -> serveJson(ex, downloadsJson()));
         server.createContext("/api/failures",      ex -> serveJson(ex, failuresJson()));
         server.createContext("/api/platform-stats",ex -> serveJson(ex, platformStatsJson()));
+        server.createContext("/api/performance",   ex -> serveJson(ex, performanceJson()));
         server.createContext("/api/log",           ex -> serveJson(ex, logLines(ex)));
 
         // Per-worker controls: /api/worker/{id}/run|force|stop
@@ -616,6 +626,198 @@ public class DashboardMain {
         } catch (Exception e) { return "[]"; }
     }
 
+    // ── /api/performance — real platform analytics ────────────────────────
+
+    private static String performanceJson() {
+        try {
+            ObjectNode result = mapper.createObjectNode();
+            ArrayNode ytArr = mapper.createArrayNode();
+            ArrayNode fbArr = mapper.createArrayNode();
+            ArrayNode igArr = mapper.createArrayNode();
+
+            okhttp3.OkHttpClient http = new okhttp3.OkHttpClient.Builder()
+                .connectTimeout(Duration.ofSeconds(15))
+                .readTimeout(Duration.ofSeconds(20)).build();
+
+            for (WorkerConfig cfg : workerConfigs) {
+                if (!cfg.isEnabled()) continue;
+                Path logPath = Path.of("./media/upload_log_" + cfg.id() + ".json");
+                JsonNode log = Files.exists(logPath) ? mapper.readTree(logPath.toFile()) : mapper.createObjectNode();
+
+                // ── YouTube ───────────────────────────────────────────
+                List<String> ytIds = new ArrayList<>();
+                Map<String, String> ytTimes = new LinkedHashMap<>();
+                log.path("uploads").fields().forEachRemaining(e -> {
+                    for (JsonNode item : e.getValue()) {
+                        if (!item.path("platform").asText("").startsWith("youtube")) continue;
+                        String id = extractYouTubeId(item.path("url").asText(""));
+                        if (id != null && !ytTimes.containsKey(id))
+                            ytTimes.put(id, item.path("uploadedAt").asText(""));
+                        if (id != null && !ytIds.contains(id)) ytIds.add(id);
+                    }
+                });
+                if (!ytIds.isEmpty() && cfg.youtube() != null) {
+                    try {
+                        YouTube yt = buildYouTubeClient(cfg.youtube().tokenDir(), cfg.youtube().resolvedSecretsFile());
+                        ObjectNode wn = mapper.createObjectNode();
+                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
+                        ArrayNode videos = mapper.createArrayNode();
+                        long totViews = 0, totLikes = 0, totComments = 0;
+                        for (int i = 0; i < ytIds.size(); i += 50) {
+                            List<String> batch = ytIds.subList(i, Math.min(i + 50, ytIds.size()));
+                            var resp = yt.videos().list(List.of("statistics", "snippet")).setId(batch).execute();
+                            for (var v : resp.getItems()) {
+                                long views = 0, likes = 0, coms = 0;
+                                if (v.getStatistics() != null) {
+                                    views = v.getStatistics().getViewCount()    != null ? v.getStatistics().getViewCount().longValue()    : 0;
+                                    likes = v.getStatistics().getLikeCount()    != null ? v.getStatistics().getLikeCount().longValue()    : 0;
+                                    coms  = v.getStatistics().getCommentCount() != null ? v.getStatistics().getCommentCount().longValue() : 0;
+                                }
+                                ObjectNode vn = mapper.createObjectNode();
+                                vn.put("id", v.getId());
+                                vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                vn.put("at", ytTimes.getOrDefault(v.getId(), ""));
+                                vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
+                                if (v.getSnippet() != null) {
+                                    vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
+                                    var th = v.getSnippet().getThumbnails();
+                                    if (th != null && th.getMedium() != null) vn.put("thumb", th.getMedium().getUrl());
+                                    else if (th != null && th.getDefault() != null) vn.put("thumb", th.getDefault().getUrl());
+                                }
+                                videos.add(vn);
+                                totViews += views; totLikes += likes; totComments += coms;
+                            }
+                        }
+                        List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
+                        sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
+                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                        wn.put("totalViews", totViews); wn.put("totalLikes", totLikes); wn.put("totalComments", totComments);
+                        wn.set("videos", top); ytArr.add(wn);
+                    } catch (Exception ignored) {}
+                }
+
+                // ── Facebook ──────────────────────────────────────────
+                if (cfg.facebook() != null && cfg.facebook().isConfigured()) {
+                    try {
+                        String pageToken = getFbPageToken(cfg.facebook().pageId(), cfg.facebook().userToken(), http);
+                        okhttp3.Request req = new okhttp3.Request.Builder()
+                            .url("https://graph.facebook.com/v19.0/" + cfg.facebook().pageId()
+                                + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=20&access_token=" + pageToken)
+                            .get().build();
+                        ObjectNode wn = mapper.createObjectNode();
+                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
+                        ArrayNode videos = mapper.createArrayNode();
+                        long totViews = 0, totLikes = 0;
+                        try (okhttp3.Response r = http.newCall(req).execute()) {
+                            JsonNode json = mapper.readTree(r.body().string());
+                            for (JsonNode v : json.path("data")) {
+                                long views = v.path("views").asLong(0);
+                                long likes = v.path("likes").path("summary").path("total_count").asLong(0);
+                                long coms  = v.path("comments").path("summary").path("total_count").asLong(0);
+                                String desc = v.path("description").asText("");
+                                ObjectNode vn = mapper.createObjectNode();
+                                vn.put("id", v.path("id").asText(""));
+                                vn.put("title", desc.length() > 80 ? desc.substring(0, 80) : desc);
+                                vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                vn.put("at", v.path("created_time").asText(""));
+                                vn.put("url", "https://www.facebook.com/watch?v=" + v.path("id").asText(""));
+                                videos.add(vn); totViews += views; totLikes += likes;
+                            }
+                        }
+                        List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
+                        sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
+                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                        wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
+                        wn.set("videos", top); fbArr.add(wn);
+                    } catch (Exception ignored) {}
+                }
+
+                // ── Instagram ─────────────────────────────────────────
+                if (cfg.instagram() != null && cfg.instagram().isConfigured()) {
+                    try {
+                        String tok = cfg.instagram().accessToken();
+                        String uid = cfg.instagram().userId();
+                        okhttp3.Request req = new okhttp3.Request.Builder()
+                            .url("https://graph.facebook.com/v21.0/" + uid
+                                + "/media?fields=id,like_count,comments_count,media_type,timestamp,permalink,thumbnail_url&limit=20&access_token=" + tok)
+                            .get().build();
+                        ObjectNode wn = mapper.createObjectNode();
+                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
+                        ArrayNode posts = mapper.createArrayNode();
+                        long totLikes = 0, totComs = 0, totPlays = 0;
+                        try (okhttp3.Response r = http.newCall(req).execute()) {
+                            JsonNode json = mapper.readTree(r.body().string());
+                            for (JsonNode p : json.path("data")) {
+                                String mid   = p.path("id").asText("");
+                                long likes   = p.path("like_count").asLong(0);
+                                long coms    = p.path("comments_count").asLong(0);
+                                long plays   = 0;
+                                try {
+                                    okhttp3.Request ir = new okhttp3.Request.Builder()
+                                        .url("https://graph.facebook.com/v21.0/" + mid + "/insights?metric=video_views&access_token=" + tok)
+                                        .get().build();
+                                    try (okhttp3.Response rv = http.newCall(ir).execute()) {
+                                        JsonNode ins = mapper.readTree(rv.body().string());
+                                        for (JsonNode m : ins.path("data"))
+                                            if ("video_views".equals(m.path("name").asText("")))
+                                                plays = m.path("values").path(0).path("value").asLong(0);
+                                    }
+                                } catch (Exception ignored2) {}
+                                ObjectNode pn = mapper.createObjectNode();
+                                pn.put("id", mid); pn.put("likes", likes); pn.put("comments", coms);
+                                pn.put("plays", plays); pn.put("type", p.path("media_type").asText(""));
+                                pn.put("at", p.path("timestamp").asText(""));
+                                pn.put("url", p.path("permalink").asText(""));
+                                pn.put("thumb", p.path("thumbnail_url").asText(""));
+                                posts.add(pn); totLikes += likes; totComs += coms; totPlays += plays;
+                            }
+                        }
+                        List<JsonNode> sorted = new ArrayList<>(); posts.forEach(sorted::add);
+                        sorted.sort((a, b) -> Long.compare(b.path("plays").asLong() + b.path("likes").asLong(),
+                                                            a.path("plays").asLong() + a.path("likes").asLong()));
+                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                        wn.put("totalLikes", totLikes); wn.put("totalComments", totComs); wn.put("totalPlays", totPlays);
+                        wn.set("posts", top); igArr.add(wn);
+                    } catch (Exception ignored) {}
+                }
+            }
+            result.set("youtube", ytArr); result.set("facebook", fbArr); result.set("instagram", igArr);
+            return mapper.writeValueAsString(result);
+        } catch (Exception e) { return "{}"; }
+    }
+
+    private static String getFbPageToken(String pageId, String userToken, okhttp3.OkHttpClient http) throws Exception {
+        okhttp3.Request req = new okhttp3.Request.Builder()
+            .url("https://graph.facebook.com/v19.0/" + pageId + "?fields=access_token&access_token=" + userToken)
+            .get().build();
+        try (okhttp3.Response r = http.newCall(req).execute()) {
+            JsonNode json = mapper.readTree(r.body().string());
+            if (json.has("error")) throw new RuntimeException("Token error");
+            return json.get("access_token").asText();
+        }
+    }
+
+    private static YouTube buildYouTubeClient(String tokenDir, String secretsFile) throws Exception {
+        var jf = GsonFactory.getDefaultInstance();
+        var tr = GoogleNetHttpTransport.newTrustedTransport();
+        GoogleClientSecrets secrets = GoogleClientSecrets.load(jf,
+            new java.io.InputStreamReader(new java.io.FileInputStream(secretsFile)));
+        GoogleAuthorizationCodeFlow flow = new GoogleAuthorizationCodeFlow.Builder(
+            tr, jf, secrets, List.of("https://www.googleapis.com/auth/youtube"))
+            .setDataStoreFactory(new FileDataStoreFactory(new java.io.File(tokenDir)))
+            .setAccessType("offline").build();
+        Credential cred = flow.loadCredential("user");
+        if (cred == null) throw new RuntimeException("No YouTube credential");
+        return new YouTube.Builder(tr, jf, cred).setApplicationName("generator").build();
+    }
+
+    private static String extractYouTubeId(String url) {
+        if (url == null || url.isEmpty()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?:v=|shorts/|youtu\\.be/)([\\w-]{11})").matcher(url);
+        return m.find() ? m.group(1) : null;
+    }
+
     // ── /api/platform-stats ───────────────────────────────────────────────
 
     private static String platformStatsJson() {
@@ -879,7 +1081,7 @@ tr:hover td { background: #111122; }
            display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .ps-title { font-size: 0.95rem; font-weight: 700; }
 .ps-totals { display: flex; gap: 10px; margin-left: auto; }
-.ps-big { font-size: 1.3rem; font-weight: 800; color: #e94560; line-height: 1; }
+.ps-big { font-size: 1.3rem; font-weight: 800; color: #e0e0f0; line-height: 1; }
 .ps-sub { font-size: 0.62rem; color: #555; margin-top: 2px; text-align: center; }
 .ps-num { display: flex; flex-direction: column; align-items: center; }
 
@@ -900,6 +1102,36 @@ tr:hover td { background: #111122; }
                  padding: 2px 7px; border-radius: 8px; }
 .ps-today-badge { font-size: 0.65rem; color: #4caf50; background: #0a2a0a;
                   padding: 2px 7px; border-radius: 8px; }
+
+/* ── Live Stats tab ──────────────────────────────────────────────────── */
+.live-section { margin-bottom: 28px; }
+.live-plat-header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px;
+                    padding-bottom: 10px; border-bottom: 1px solid #1e1e36; }
+.live-plat-icon { width: 32px; height: 32px; border-radius: 8px; background: #1e1e40;
+                  display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.live-plat-name { font-size: 1.05rem; font-weight: 700; }
+.live-plat-totals { display: flex; gap: 20px; margin-left: auto; }
+.live-stat { display: flex; flex-direction: column; align-items: center; }
+.live-stat b { font-size: 1.15rem; font-weight: 800; color: #e94560; }
+.live-stat span { font-size: 0.6rem; color: #555; margin-top: 2px; }
+.live-worker-section { margin-bottom: 20px; }
+.live-worker-name { font-size: 0.8rem; font-weight: 700; color: #888; margin-bottom: 10px;
+                    display: flex; align-items: center; gap: 6px; }
+.live-videos-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.live-video-card { background: #141428; border-radius: 10px; padding: 10px; border: 1px solid #1e1e3a;
+                   display: flex; flex-direction: column; gap: 6px; transition: border-color .2s; }
+.live-video-card:hover { border-color: #2a2a5a; }
+.live-video-thumb { width: 100%; height: 88px; object-fit: cover; border-radius: 6px; display: block; }
+.live-video-thumb-ph { width: 100%; height: 88px; background: #1e1e40; border-radius: 6px;
+                        display: flex; align-items: center; justify-content: center; }
+.live-video-title { font-size: 0.7rem; line-height: 1.4; color: #bbb; max-height: 2.8em;
+                    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.live-eng-row { display: flex; gap: 8px; }
+.live-eng { display: flex; align-items: center; gap: 2px; font-size: 0.66rem; color: #555; }
+.live-eng b { color: #999; font-weight: 700; }
+.live-eng-bar-track { height: 3px; background: #1e1e40; border-radius: 2px; overflow: hidden; }
+.live-eng-bar-fill  { height: 100%; border-radius: 2px; transition: width .4s; }
+.live-empty { color: #444; font-size: 0.82rem; padding: 48px; text-align: center; }
 
 /* ── Shared log section ──────────────────────────────────────────────── */
 .log-section { margin-top: 16px; background: #0a0a18; border-radius: 10px;
@@ -945,6 +1177,7 @@ tr:hover td { background: #111122; }
   <div class="tab"        data-tab="history"   onclick="switchTab('history')">📜 History</div>
   <div class="tab"        data-tab="failures"  onclick="switchTab('failures')">⚠️ Failures</div>
   <div class="tab"        data-tab="platforms" onclick="switchTab('platforms')">📊 Platforms</div>
+  <div class="tab"        data-tab="live"      onclick="switchTab('live')">📡 Live</div>
 </div>
 
 <div class="content">
@@ -994,6 +1227,11 @@ tr:hover td { background: #111122; }
     <div class="plat-stats-grid" id="plat-stats-grid"></div>
   </div>
 
+  <!-- Live Stats tab -->
+  <div class="panel" id="tab-live">
+    <div id="live-content"><div class="live-empty">Click the tab to load analytics…</div></div>
+  </div>
+
   <!-- Failures tab -->
   <div class="panel" id="tab-failures">
     <table><thead><tr><th>File</th><th>Platform</th><th>Title</th><th>Error</th><th>Failed at</th></tr></thead>
@@ -1033,6 +1271,7 @@ function switchTab(name) {
   if (name === 'history')   loadHistory();
   if (name === 'failures')  loadFailures();
   if (name === 'platforms') loadPlatformStats();
+  if (name === 'live')      loadPerformance();
 }
 
 async function api(path) {
@@ -1501,6 +1740,177 @@ function relTimeAgo(iso) {
   if (diff < 60) return diff + 'm ago';
   if (diff < 1440) return Math.floor(diff/60) + 'h ago';
   return Math.floor(diff/1440) + 'd ago';
+}
+
+// ── Live Stats ────────────────────────────────────────────────────────
+function fmtNum(n) {
+  if (!n || n === 0) return '0';
+  if (n >= 1000000) return (n/1000000).toFixed(1) + 'M';
+  if (n >= 1000)    return (n/1000).toFixed(1) + 'K';
+  return String(n);
+}
+
+async function loadPerformance() {
+  const container = document.getElementById('live-content');
+  container.innerHTML = '<div class="live-empty" style="color:#555">Fetching platform analytics…</div>';
+  const data = await api('/api/performance');
+  if (!data) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to load analytics.</div>'; return; }
+
+  const sections = [];
+
+  // ── YouTube ──────────────────────────────────────────────────────────
+  if (data.youtube && data.youtube.length) {
+    const totViews = data.youtube.reduce((s, w) => s + (w.totalViews || 0), 0);
+    const totLikes = data.youtube.reduce((s, w) => s + (w.totalLikes || 0), 0);
+    const totComs  = data.youtube.reduce((s, w) => s + (w.totalComments || 0), 0);
+
+    const workerBlocks = data.youtube.map((w, wi) => {
+      if (!w.videos || !w.videos.length) return '';
+      const maxViews = Math.max(1, ...w.videos.map(v => v.views || 0));
+      const cards = w.videos.slice(0, 10).map(v => {
+        const vPct = Math.round((v.views || 0) / maxViews * 100);
+        const thumb = v.thumb
+          ? `<a href="${v.url}" target="_blank"><img class="live-video-thumb" src="${v.thumb}" loading="lazy"></a>`
+          : `<div class="live-video-thumb-ph"><img src="${FAVICON}youtube.com" width="24" height="24" style="opacity:.3"></div>`;
+        return `<div class="live-video-card">
+          ${thumb}
+          <div class="live-video-title">${esc(v.title || v.id)}</div>
+          <div class="live-eng-row">
+            <div class="live-eng">👁&nbsp;<b>${fmtNum(v.views)}</b></div>
+            <div class="live-eng">👍&nbsp;<b>${fmtNum(v.likes)}</b></div>
+            <div class="live-eng">💬&nbsp;<b>${fmtNum(v.comments)}</b></div>
+          </div>
+          <div class="live-eng-bar-track"><div class="live-eng-bar-fill" style="width:${vPct}%;background:#ff0000"></div></div>
+          <div style="font-size:.6rem;color:#444">${fmt(v.at)}</div>
+        </div>`;
+      }).join('');
+      const dotCol = WORKER_COLORS[wi % WORKER_COLORS.length];
+      return `<div class="live-worker-section">
+        <div class="live-worker-name">
+          <span style="width:8px;height:8px;border-radius:50%;background:${dotCol};display:inline-block;flex-shrink:0"></span>
+          ${esc(w.workerName)}
+          <span style="font-size:.66rem;color:#444">· ${fmtNum(w.totalViews)} views · ${fmtNum(w.totalLikes)} likes · ${fmtNum(w.totalComments)} comments</span>
+        </div>
+        <div class="live-videos-grid">${cards}</div>
+      </div>`;
+    }).join('');
+
+    sections.push(`<div class="live-section">
+      <div class="live-plat-header">
+        <div class="live-plat-icon"><img src="${FAVICON}youtube.com" width="18" height="18" style="border-radius:4px"></div>
+        <div class="live-plat-name">YouTube</div>
+        <div class="live-plat-totals">
+          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totViews)}</b><span>views</span></div>
+          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totLikes)}</b><span>likes</span></div>
+          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totComs)}</b><span>comments</span></div>
+        </div>
+      </div>
+      ${workerBlocks}
+    </div>`);
+  }
+
+  // ── Facebook ─────────────────────────────────────────────────────────
+  if (data.facebook && data.facebook.length) {
+    const totViews = data.facebook.reduce((s, w) => s + (w.totalViews || 0), 0);
+    const totLikes = data.facebook.reduce((s, w) => s + (w.totalLikes || 0), 0);
+
+    const workerBlocks = data.facebook.map((w, wi) => {
+      if (!w.videos || !w.videos.length) return '';
+      const maxViews = Math.max(1, ...w.videos.map(v => v.views || 0));
+      const cards = w.videos.slice(0, 10).map(v => {
+        const vPct = Math.round((v.views || 0) / maxViews * 100);
+        return `<div class="live-video-card">
+          <div class="live-video-thumb-ph"><img src="${FAVICON}facebook.com" width="24" height="24" style="opacity:.35"></div>
+          <div class="live-video-title">${esc(v.title || v.id)}</div>
+          <div class="live-eng-row">
+            <div class="live-eng">👁&nbsp;<b>${fmtNum(v.views)}</b></div>
+            <div class="live-eng">👍&nbsp;<b>${fmtNum(v.likes)}</b></div>
+            <div class="live-eng">💬&nbsp;<b>${fmtNum(v.comments)}</b></div>
+          </div>
+          <div class="live-eng-bar-track"><div class="live-eng-bar-fill" style="width:${vPct}%;background:#1877f2"></div></div>
+          <div style="font-size:.6rem;color:#444">${fmt(v.at)}</div>
+        </div>`;
+      }).join('');
+      const dotCol = WORKER_COLORS[wi % WORKER_COLORS.length];
+      return `<div class="live-worker-section">
+        <div class="live-worker-name">
+          <span style="width:8px;height:8px;border-radius:50%;background:${dotCol};display:inline-block;flex-shrink:0"></span>
+          ${esc(w.workerName)}
+          <span style="font-size:.66rem;color:#444">· ${fmtNum(w.totalViews)} views · ${fmtNum(w.totalLikes)} likes</span>
+        </div>
+        <div class="live-videos-grid">${cards}</div>
+      </div>`;
+    }).join('');
+
+    sections.push(`<div class="live-section">
+      <div class="live-plat-header">
+        <div class="live-plat-icon"><img src="${FAVICON}facebook.com" width="18" height="18" style="border-radius:4px"></div>
+        <div class="live-plat-name">Facebook</div>
+        <div class="live-plat-totals">
+          <div class="live-stat"><b style="color:#1877f2">${fmtNum(totViews)}</b><span>views</span></div>
+          <div class="live-stat"><b style="color:#1877f2">${fmtNum(totLikes)}</b><span>likes</span></div>
+        </div>
+      </div>
+      ${workerBlocks}
+    </div>`);
+  }
+
+  // ── Instagram ─────────────────────────────────────────────────────────
+  if (data.instagram && data.instagram.length) {
+    const totPlays = data.instagram.reduce((s, w) => s + (w.totalPlays || 0), 0);
+    const totLikes = data.instagram.reduce((s, w) => s + (w.totalLikes || 0), 0);
+    const totComs  = data.instagram.reduce((s, w) => s + (w.totalComments || 0), 0);
+
+    const workerBlocks = data.instagram.map((w, wi) => {
+      if (!w.posts || !w.posts.length) return '';
+      const maxEng = Math.max(1, ...w.posts.map(p => (p.plays || 0) + (p.likes || 0)));
+      const cards = w.posts.slice(0, 10).map(p => {
+        const eng = (p.plays || 0) + (p.likes || 0);
+        const pct = Math.round(eng / maxEng * 100);
+        const thumb = p.thumb
+          ? `<a href="${p.url}" target="_blank"><img class="live-video-thumb" src="${p.thumb}" loading="lazy"></a>`
+          : `<div class="live-video-thumb-ph"><img src="${FAVICON}instagram.com" width="24" height="24" style="opacity:.35"></div>`;
+        return `<div class="live-video-card">
+          ${thumb}
+          <div class="live-video-title" style="color:#888">${p.type || 'Reel'} · ${fmt(p.at)}</div>
+          <div class="live-eng-row">
+            <div class="live-eng">▶&nbsp;<b>${fmtNum(p.plays)}</b></div>
+            <div class="live-eng">❤&nbsp;<b>${fmtNum(p.likes)}</b></div>
+            <div class="live-eng">💬&nbsp;<b>${fmtNum(p.comments)}</b></div>
+          </div>
+          <div class="live-eng-bar-track"><div class="live-eng-bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#833ab4,#fd1d1d,#fcb045)"></div></div>
+        </div>`;
+      }).join('');
+      const dotCol = WORKER_COLORS[wi % WORKER_COLORS.length];
+      return `<div class="live-worker-section">
+        <div class="live-worker-name">
+          <span style="width:8px;height:8px;border-radius:50%;background:${dotCol};display:inline-block;flex-shrink:0"></span>
+          ${esc(w.workerName)}
+          <span style="font-size:.66rem;color:#444">· ${fmtNum(w.totalPlays)} plays · ${fmtNum(w.totalLikes)} likes · ${fmtNum(w.totalComments)} comments</span>
+        </div>
+        <div class="live-videos-grid">${cards}</div>
+      </div>`;
+    }).join('');
+
+    sections.push(`<div class="live-section">
+      <div class="live-plat-header">
+        <div class="live-plat-icon"><img src="${FAVICON}instagram.com" width="18" height="18" style="border-radius:4px"></div>
+        <div class="live-plat-name">Instagram</div>
+        <div class="live-plat-totals">
+          <div class="live-stat"><b style="color:#e1306c">${fmtNum(totPlays)}</b><span>plays</span></div>
+          <div class="live-stat"><b style="color:#e1306c">${fmtNum(totLikes)}</b><span>likes</span></div>
+          <div class="live-stat"><b style="color:#e1306c">${fmtNum(totComs)}</b><span>comments</span></div>
+        </div>
+      </div>
+      ${workerBlocks}
+    </div>`);
+  }
+
+  if (!sections.length) {
+    container.innerHTML = '<div class="live-empty">No analytics data yet — upload some videos first.</div>';
+    return;
+  }
+  container.innerHTML = sections.join('');
 }
 
 // ── Refresh loop ──────────────────────────────────────────────────────
