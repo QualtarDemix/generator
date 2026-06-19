@@ -1,0 +1,385 @@
+package com.generator;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.generator.SharedPool.VideoEntry;
+import com.generator.config.AppConfig;
+import com.generator.config.AppConfig.PlatformConfig;
+import com.generator.config.WorkerConfig;
+import com.generator.service.MetadataHumanizerService;
+import com.generator.service.MetadataHumanizerService.HumanizedMeta;
+import com.generator.service.TrendingHashtagService;
+import com.generator.upload.*;
+import okhttp3.OkHttpClient;
+
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * One upload worker bound to a single set of platform credentials.
+ * Multiple AccountWorkers share a single SharedPool and run concurrently.
+ *
+ * Thread-safety:
+ *  - running.compareAndSet(false, true) prevents double-fire
+ *  - stopRequested is polled between platforms so the worker exits cleanly
+ *  - All public state (status, counts, last error) is updated via Atomics
+ */
+public class AccountWorker implements Runnable {
+
+    public enum Status { IDLE, RUNNING, STOPPING, ERROR, DISABLED }
+
+    @FunctionalInterface
+    interface UploadFn {
+        String upload(Path video, String title, String description, String hashtags) throws Exception;
+    }
+
+    private final WorkerConfig config;
+    private final SharedPool   pool;
+    private final ObjectMapper mapper;
+    private final OkHttpClient client;
+
+    private final AtomicBoolean           running       = new AtomicBoolean(false);
+    private final AtomicBoolean           stopRequested = new AtomicBoolean(false);
+    private final AtomicBoolean           forceNextRun  = new AtomicBoolean(false);
+    private final AtomicBoolean           disabled      = new AtomicBoolean(false);
+    private final AtomicReference<Status> status        = new AtomicReference<>(Status.IDLE);
+    private final AtomicInteger           uploadCount   = new AtomicInteger(0);
+    private final AtomicReference<String> lastError     = new AtomicReference<>("");
+    private final AtomicReference<String> lastRunAt     = new AtomicReference<>("");
+
+    public AccountWorker(WorkerConfig config, SharedPool pool, ObjectMapper mapper, OkHttpClient client) {
+        this.config = config;
+        this.pool   = pool;
+        this.mapper = mapper;
+        this.client = client;
+    }
+
+    // ── Public state (read by dashboard / scheduler) ─────────────────────
+
+    public String workerId()   { return config.id(); }
+    public String workerName() { return config.name(); }
+    public Status getStatus()  { return status.get(); }
+    public int    uploadCount(){ return uploadCount.get(); }
+    public String lastError()  { return lastError.get(); }
+    public String lastRunAt()  { return lastRunAt.get(); }
+    public boolean isRunning() { return running.get(); }
+
+    /** Signal the worker to finish the current platform and then exit. */
+    public void requestStop() {
+        stopRequested.set(true);
+        status.compareAndSet(Status.RUNNING, Status.STOPPING);
+    }
+
+    /** Next run will bypass daily budget limits. */
+    public void setForceNextRun() { forceNextRun.set(true); }
+
+    public boolean isDisabled() { return disabled.get(); }
+    public void disable() { disabled.set(true);  status.set(Status.DISABLED); }
+    public void enable()  { disabled.set(false); status.compareAndSet(Status.DISABLED, Status.IDLE); }
+
+    // ── Main run loop ─────────────────────────────────────────────────────
+
+    @Override
+    public void run() {
+        if (disabled.get()) {
+            System.out.println("[" + config.id() + "] Disabled — skipping run.");
+            return;
+        }
+        if (!running.compareAndSet(false, true)) {
+            System.out.println("[" + config.id() + "] Already running — skipping trigger.");
+            return;
+        }
+        stopRequested.set(false);
+        status.set(Status.RUNNING);
+        String runId = config.id() + "-" + System.currentTimeMillis();
+        lastRunAt.set(LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        System.out.println("[" + config.id() + "] Run started  runId=" + runId);
+        // tracker not available yet — logEvent called after tracker is created below
+
+        try {
+            OrchestratorMain.SimpleTracker tracker = new OrchestratorMain.SimpleTracker(
+                    Path.of(config.uploadLogPath()), mapper);
+            tracker.logEvent("run", null, "Run started  runId=" + runId);
+
+            // Instantiate services from per-worker credentials
+            YouTubeUploadService youtube = new YouTubeUploadService(config.youtube().tokenDir(), config.youtube().resolvedSecretsFile());
+
+            FacebookUploadService facebook = (config.facebook() != null && config.facebook().isConfigured())
+                    ? new FacebookUploadService(client, mapper,
+                            config.facebook().pageId(), config.facebook().userToken())
+                    : null;
+
+            InstagramUploadService instagram = (config.instagram() != null && config.instagram().isConfigured())
+                    ? new InstagramUploadService(client, mapper,
+                            config.instagram().userId(), config.instagram().accessToken())
+                    : null;
+
+            DailymotionUploadService dailymotion = (config.dailymotion() != null && config.dailymotion().isConfigured())
+                    ? new DailymotionUploadService(client, mapper,
+                            config.dailymotion().apiKey(),
+                            config.dailymotion().apiSecret(),
+                            config.dailymotion().resolvedTokenFile())
+                    : null;
+
+            // com.generator.upload.SnapchatUploadService snapchat =
+            //         (config.snapchat() != null && config.snapchat().isConfigured())
+            //         ? new com.generator.upload.SnapchatUploadService(client, mapper,
+            //                 config.snapchat().clientId(),
+            //                 config.snapchat().clientSecret(),
+            //                 config.snapchat().publicProfileId(),
+            //                 config.snapchat().resolvedTokenFile())
+            //         : null;
+            com.generator.upload.SnapchatUploadService snapchat = null;
+
+            TrendingHashtagService   trending  = new TrendingHashtagService(client, mapper);
+            MetadataHumanizerService humanizer = new MetadataHumanizerService(client, mapper);
+
+            Map<String, UploadFn> uploaders = new LinkedHashMap<>();
+            uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+            uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+            if (instagram   != null) uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
+            if (facebook    != null) uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
+            if (facebook    != null) uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
+            if (dailymotion != null) uploaders.put("dailymotion",    (p, t, d, h) -> dailymotion.upload(p, t, d, h));
+            // if (snapchat != null) uploaders.put("snapchat", (p, t, d, h) -> snapchat.upload(p, t, d, h));
+
+            boolean forceBudget = forceNextRun.getAndSet(false) || "true".equals(System.getProperty("force.budget"));
+            boolean isManual    = "true".equals(System.getProperty("manual"));
+            int delayMinMs = isManual ? 0      : 25_000;
+            int delayMaxMs = isManual ? 1      : 120_000;
+            Random rnd     = new Random();
+
+            String trendingHashtags = trending.getTrendingHashtags();
+
+            // Per-run caches — avoids calling Groq/ffprobe twice for the same file
+            Map<String, HumanizedMeta> metaCache = new HashMap<>();
+            Map<String, Integer>       durCache  = new HashMap<>();
+
+            // Per-run stats for end-of-run summary
+            Map<String, List<String>> runSuccesses        = new LinkedHashMap<>();
+            Map<String, List<String>> runFailures         = new LinkedHashMap<>();
+            Map<String, Set<String>>  platformSkipReasons = new LinkedHashMap<>();
+
+            pool.reload();
+
+            for (String platform : uploaders.keySet()) {
+                if (stopRequested.get()) {
+                    System.out.println("[" + config.id() + "] Stop requested — exiting loop after " + platform);
+                    break;
+                }
+
+                // Platform-level budget gate
+                if (!forceBudget && tracker.isRateLimited(platform)) {
+                    String msg = "rate-limited until " + tracker.getRateLimitResetStr(platform);
+                    System.out.println("[" + config.id() + "][" + platform + "] " + msg);
+                    platformSkipReasons.computeIfAbsent(platform, k -> new LinkedHashSet<>()).add(msg);
+                    tracker.logEvent("skip", platform, msg);
+                    continue;
+                }
+                PlatformConfig cfg = AppConfig.PLATFORM_LIMITS.get(platform);
+                if (!forceBudget && cfg != null && tracker.countToday(platform) >= cfg.dailyMax()) {
+                    String msg = "daily budget full (" + cfg.dailyMax() + "/day)";
+                    System.out.println("[" + config.id() + "][" + platform + "] " + msg);
+                    platformSkipReasons.computeIfAbsent(platform, k -> new LinkedHashSet<>()).add(msg);
+                    tracker.logEvent("skip", platform, msg);
+                    continue;
+                }
+
+                // Duration cap for short-form platforms (captured as effectively-final for lambda)
+                Integer maxSec = AppConfig.PLATFORM_MAX_SECS.get(platform);
+
+                // Claim the first eligible video atomically
+                VideoEntry claimed = pool.claimEligible(config.id(), candidate -> {
+                    if (candidate.source().equals(platform)) return false;
+                    if (tracker.isUploaded(candidate.filename(), platform))       return false;
+                    if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
+                    if (tracker.hasFailed(candidate.filename(), platform))        return false;
+                    if (maxSec != null) {
+                        int dur = durCache.computeIfAbsent(candidate.filename(), k -> {
+                            int d = candidate.metadata().path("durationSeconds").asInt(0);
+                            return d > 0 ? d : probeDuration(
+                                    Path.of(AppConfig.VIRAL_REELS_DIR, candidate.source(), candidate.filename()));
+                        });
+                        if (dur > 0 && dur > maxSec) return false;
+                    }
+                    return true;
+                });
+
+                if (claimed == null) {
+                    System.out.println("[" + config.id() + "][" + platform + "] pool exhausted for this platform");
+                    platformSkipReasons.computeIfAbsent(platform, k -> new LinkedHashSet<>()).add("pool empty");
+                    tracker.logEvent("skip", platform, "pool empty / no eligible video");
+                    continue;
+                }
+
+                Path videoPath = Path.of(AppConfig.VIRAL_REELS_DIR, claimed.source(), claimed.filename());
+
+                // Humanize metadata (Groq call — cached per file across platforms)
+                if (!metaCache.containsKey(claimed.filename())) {
+                    String origTitle = claimed.metadata().path("title").asText(
+                            claimed.postId().isEmpty() ? "video" : claimed.postId());
+                    String origDesc  = claimed.metadata().path("description").asText(null);
+                    List<String> origTags = new ArrayList<>();
+                    for (JsonNode ht : claimed.metadata().path("hashtags")) origTags.add(ht.asText());
+                    try {
+                        metaCache.put(claimed.filename(),
+                                humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags));
+                    } catch (Exception humEx) {
+                        System.out.println("[" + config.id() + "][" + platform + "] humanizer failed: "
+                                + humEx.getMessage());
+                        pool.release(claimed.filename());
+                        continue;
+                    }
+                }
+                HumanizedMeta meta = metaCache.get(claimed.filename());
+
+                System.out.println("[" + config.id() + "][" + platform + "] uploading " + claimed.filename());
+                System.out.println("[" + config.id() + "] Title: " + meta.title());
+
+                int delaySec = (delayMinMs + rnd.nextInt(Math.max(1, delayMaxMs - delayMinMs))) / 1000;
+                if (delaySec > 0) {
+                    System.out.printf("[%s][%s] waiting %ds...%n", config.id(), platform, delaySec);
+                    Thread.sleep((long) delaySec * 1000);
+                }
+
+                try {
+                    String url = uploaders.get(platform).upload(
+                            videoPath, meta.title(), meta.description(), meta.hashtags());
+                    // Log write is separate — a write failure must not undo a successful upload
+                    try {
+                        tracker.markUploaded(claimed.filename(), claimed.postId(), platform,
+                                meta.title(), meta.description(), meta.hashtags(), url);
+                    } catch (Exception logEx) {
+                        System.out.println("[" + config.id() + "][WARN] log write failed for "
+                                + claimed.filename() + ": " + logEx.getMessage());
+                    }
+                    uploadCount.incrementAndGet();
+                    runSuccesses.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title());
+                    tracker.logEvent("ok", platform, platform + " → " + url + "  \"" + meta.title() + "\"");
+                    System.out.println("[" + config.id() + "][OK] " + platform + " -> " + url);
+
+                } catch (Exception e) {
+                    String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    System.out.println("[" + config.id() + "][FAIL] " + platform + "/" + claimed.filename()
+                            + ": " + errMsg);
+                    runFailures.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title() + " — " + errMsg);
+                    tracker.logEvent("fail", platform, platform + " FAILED: " + errMsg);
+                    try { tracker.markFailed(claimed.filename(), platform, meta.title(), errMsg); }
+                    catch (Exception ignored) {}
+                    pool.release(claimed.filename()); // let another worker retry
+
+                    if (OrchestratorMain.isRateLimitError(errMsg)) {
+                        Instant resetAt = OrchestratorMain.nextResetTime(platform, Instant.now());
+                        try { tracker.markRateLimited(platform, resetAt); } catch (Exception ignored2) {}
+                        System.out.println("[" + config.id() + "] rate-limited on " + platform
+                                + " until " + resetAt.atZone(ZoneId.of("UTC"))
+                                        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) + " UTC");
+                    }
+                }
+            }
+
+            status.set(Status.IDLE);
+
+            // ── Run summary ───────────────────────────────────────────────
+            int totalFailed = runFailures.values().stream().mapToInt(List::size).sum();
+            int totalOk     = runSuccesses.values().stream().mapToInt(List::size).sum();
+            System.out.println("\n" + "=".repeat(60));
+            System.out.println("  [" + config.id() + "] Run complete — "
+                    + totalOk + " uploaded · " + totalFailed + " failed · runId=" + runId);
+            System.out.printf("  %-18s  %-14s  %-36s  %s%n", "Platform", "This run", "Why skipped / error", "Today");
+            System.out.println("  " + "-".repeat(84));
+            for (String plat : uploaders.keySet()) {
+                PlatformConfig pc  = AppConfig.PLATFORM_LIMITS.get(plat);
+                int used    = tracker.countToday(plat);
+                int max     = pc != null ? pc.dailyMax() : 0;
+                String bar  = max > 0 ? "[" + "#".repeat(used) + ".".repeat(Math.max(0, max - used)) + "] " + used + "/" + max : "";
+                List<String> ok  = runSuccesses.getOrDefault(plat, List.of());
+                List<String> bad = runFailures.getOrDefault(plat, List.of());
+                Set<String>  why = platformSkipReasons.getOrDefault(plat, Set.of());
+                String runStatus, reason = "";
+                if (!ok.isEmpty() && bad.isEmpty()) {
+                    runStatus = "✓ " + ok.size() + " ok";
+                } else if (ok.isEmpty() && !bad.isEmpty()) {
+                    runStatus = "✗ " + bad.size() + " failed";
+                    String first = bad.get(0); int dash = first.lastIndexOf(" — ");
+                    String err = dash >= 0 ? first.substring(dash + 3) : first;
+                    reason = err.length() > 36 ? err.substring(0, 33) + "..." : err;
+                } else if (!ok.isEmpty()) {
+                    runStatus = "✓ " + ok.size() + " / ✗ " + bad.size();
+                    String first = bad.get(0); int dash = first.lastIndexOf(" — ");
+                    String err = dash >= 0 ? first.substring(dash + 3) : first;
+                    reason = err.length() > 36 ? err.substring(0, 33) + "..." : err;
+                } else if (!forceBudget && tracker.isRateLimited(plat)) {
+                    runStatus = "⛔ rate-limited";
+                    reason = "resets " + tracker.getRateLimitResetStr(plat);
+                } else if (!forceBudget && pc != null && used >= pc.dailyMax()) {
+                    runStatus = "● budget-full";
+                } else {
+                    runStatus = "– skipped";
+                    reason = why.isEmpty() ? "pool empty" : String.join(", ", why);
+                    if (reason.length() > 36) reason = reason.substring(0, 33) + "...";
+                }
+                System.out.printf("  %-18s  %-14s  %-36s  %s%n", plat, runStatus, reason, bar);
+                String summary = runStatus + (reason.isEmpty() ? "" : " — " + reason)
+                        + (bar.isEmpty() ? "" : "  " + bar);
+                tracker.logEvent("run", plat, summary);
+            }
+
+            // ── Overall totals ────────────────────────────────────────────
+            System.out.println();
+            System.out.println("  Overall totals (all-time, this worker):");
+            int grandTotal = 0;
+            for (String plat : uploaders.keySet()) {
+                int total = tracker.countAll(plat);
+                grandTotal += total;
+                if (total > 0) {
+                    System.out.printf("    %-18s  %d uploads total%n", plat, total);
+                    tracker.logEvent("run", plat, "all-time: " + total + " uploads");
+                }
+            }
+            System.out.println("    " + "-".repeat(32));
+            System.out.printf("    %-18s  %d uploads total%n", "ALL PLATFORMS", grandTotal);
+            System.out.println("  " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            System.out.println("=".repeat(60));
+            tracker.logEvent("run", null, "Run complete — " + totalOk + " uploaded · " + totalFailed + " failed · all-time: " + grandTotal);
+
+        } catch (Exception e) {
+            lastError.set(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            status.set(Status.ERROR);
+            System.out.println("[" + config.id() + "] Run FAILED: " + lastError.get());
+        } finally {
+            running.set(false);
+        }
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    private static int probeDuration(Path videoPath) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(resolveBin("ffprobe"),
+                    "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    videoPath.toAbsolutePath().toString());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return 0;
+            }
+            return (int) Double.parseDouble(new String(p.getInputStream().readAllBytes()).trim());
+        } catch (Exception e) { return 0; }
+    }
+
+    private static String resolveBin(String name) {
+        for (String prefix : new String[]{"/opt/homebrew/bin/", "/usr/local/bin/"}) {
+            java.io.File f = new java.io.File(prefix + name);
+            if (f.canExecute()) return f.getAbsolutePath();
+        }
+        return name;
+    }
+}

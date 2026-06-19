@@ -5,6 +5,140 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (55)
+
+### Fix — Analytics render crash: Dailymotion `created_time` is Unix timestamp, not ISO string
+
+`v.path("created_time").asText("")` stored the raw integer (e.g. `"1718123456"`) as a string. In JS, `new Date("1718123456")` → Invalid Date → `.getHours()` → NaN → `buckets[NaN]` → `undefined` → `undefined.sum` → render crash.
+
+Fixed in `computePerformanceJson()` Dailymotion task:
+```java
+long dmTs = v.path("created_time").asLong(0);
+vn.put("at", dmTs > 0 ? java.time.Instant.ofEpochSecond(dmTs).toString() : "");
+```
+Now stores a proper ISO-8601 string (`2024-06-11T14:30:56Z`) so `new Date(...)` parses correctly and hour buckets work.
+
+---
+
+## 2026-06-19 (54)
+
+### Fix — Analytics rendering: Instagram skipped, DM included, errors visible
+
+- **Instagram removed from analytics fetch** — was slow/failing, no useful view counts; upload pipeline unaffected
+- **`dmVideos` moved before the empty check** — was declared after it, so DM data was never seen; "no analytics" showed even when DM had data
+- **Empty check updated** — now checks YT+FB+DM (not IG); changed message to "check Logs tab for fetch status"
+- **`validTabs` updated** — now includes `dm`, excludes `ig`
+- **Surrogate-pair emoji escapes removed from `platPanel`** — `\ud83d\udcc5` etc. can cause malformed UTF-8 in some Java versions; replaced with plain text labels (safe, no rendering issues)
+- **try-catch added to `renderAnaTab`** — JS errors now show in the analytics panel instead of silently leaving it in loading state
+
+---
+
+## 2026-06-19 (53)
+
+### Feature — Source tracking in Uploads + Analytics source performance card
+
+**Uploads tab:** each upload row now shows a coloured source badge (REDDIT/BLUESKY/DAILYMOTION/TWITCH) alongside the platform tag. Backend builds a `sourceMap` (filename → source) from all metadata files and includes `"source"` in every upload entry. CSS added for `.src-reddit`, `.src-bluesky`, `.src-dailymotion`, `.src-twitch` badges.
+
+**Analytics tab:** new "Content Source Performance" card appears in each platform panel when source data is available. Shows avg views/plays per download source as horizontal bar chart, highlights the best-performing source. Backend: `sourceMap` built once in `computePerformanceJson()`, YouTube task adds `ytSource` map (ytId → source via upload log × sourceMap), Facebook task does the same via `fbIdToSource`. Source field included in every video node.
+
+**Analytics loading:** added 45-poll (~90s) timeout with amber warning message if fetch takes too long. Fixed emoji literals in `platPanel` using `\uXXXX` escapes to avoid Java text block issues.
+
+---
+
+## 2026-06-19 (52)
+
+### Fix — Analytics page shows UI again; fetch progress goes to Logs tab
+
+Analytics loading state restored to a simple "Fetching…" message (no log pre-block). All `anaLog.add()` calls replaced with `System.out.println()` so progress lines ([Analytics] Starting…, [YouTube/worker1] Fetching…, [YouTube/worker1] Done…, etc.) appear in the regular dashboard Logs tab. Frontend no longer polls `/api/ana/log` — cleaner flow.
+
+---
+
+## 2026-06-19 (51)
+
+### Fix — JS syntax error breaking entire dashboard (nothing clickable)
+
+`'\n'` inside a Java text block is a valid Java escape and outputs a real newline character. Having a real newline inside a JS single-quoted string literal is a JS syntax error — the browser script parser choked on it, preventing all event handlers on the page from attaching. Fixed by writing `'\\n'` (two chars: backslash + n) in the Java source, which outputs the literal `\n` sequence that JavaScript correctly interprets. Both occurrences in `fetchAnalytics()` and `refreshAnalytics()` fixed.
+
+---
+
+## 2026-06-19 (50)
+
+### Fix — SharedPool now shuffles videos across sources
+
+`SharedPool.reload()` was loading sources in fixed order (bluesky → dailymotion → reddit → twitch), so workers would drain all bluesky videos before touching reddit/twitch. Added `Collections.shuffle(all)` after aggregating all sources — workers now pick a random mix of videos from all sources every run.
+
+---
+
+## 2026-06-19 (49)
+
+### Docs — README platform earnings table expanded
+
+Added CPM ranges, monetization minimums, key blockers, and month-6 earnings column to the platform table. Added milestone summary table (when each platform becomes monetizable). Updated Platform Status section with detailed monetization requirements for every platform (YPP thresholds, TikTok 10K follower gate, Facebook 10K + 600K min/60d, Dailymotion DPP, Snapchat invite-only, Rumble license fees, OK.ru).
+
+---
+
+## 2026-06-19 (48)
+
+### Perf — Analytics fetch parallelized; live progress log in UI
+
+`computePerformanceJson()` now runs all platform fetches (YouTube/Facebook/Instagram/Dailymotion per worker) in parallel using `CompletableFuture.runAsync()` on a dedicated 8-thread pool. All sequential waits eliminated. Instagram per-post `/{mediaId}/insights?metric=video_views` loop removed (was 20 sequential API calls = main bottleneck); likes/comments still shown.
+
+Added `anaLog` (`CopyOnWriteArrayList`) — each fetch task appends progress messages. New `/api/ana/log` endpoint returns `{"lines":[...], "loading":true/false}`. Frontend `fetchAnalytics()` + `refreshAnalytics()` now render a live `<pre>` log block showing what's happening while data loads — polls every 2s.
+
+---
+
+## 2026-06-19 (47)
+
+### Fix — Analytics pre-fetched on startup
+
+Background analytics fetch now triggered immediately when dashboard starts (`performanceJson(false)` called in `main()`). By the time the user opens the browser and clicks the Analytics tab, data is already loading or ready. Removed "Load Analytics" button — tab now auto-fetches on first open, polls until ready.
+
+---
+
+## 2026-06-19 (46)
+
+### Fix — Analytics no longer blocks dashboard logs
+
+`/api/performance` now returns instantly from a background-cached result. On first call it spawns a single daemon thread (`perf-fetch`) that does all the slow API work (YouTube/FB/IG/DM), returns `{loading:true}` until ready. Frontend polls every 3s until data arrives. Refresh hits `/api/performance/refresh` which clears cache and re-triggers background fetch. Dashboard log polling is completely unaffected.
+
+---
+
+## 2026-06-19 (45)
+
+### Fix — Dashboard auto-open restored
+
+Replaced `Desktop.getDesktop().browse()` (was opening music app on macOS) with `ProcessBuilder("open", url)` — uses macOS `open` command directly, reliably opens in default browser.
+
+---
+
+## 2026-06-19 (44)
+
+### UX — Analytics tab redesign
+
+- Platform overview cards are now clickable — clicking a card expands that platform's analytics below (no separate tab bar)
+- Active card shows "▼ showing details" indicator and highlighted background
+- Refresh button moved into the overview row as its own card (🔄), shows last-fetched time; no longer a separate bar
+- Dailymotion added to Analytics and Live tabs: fetches video stats from `api.dailymotion.com/me/videos` using stored OAuth token file; color #0066dc
+- Font sizes: set `html { font-size: 17px }`, bumped badge/wmeta/table/tabs/buttons/log; YouTube color changed red→orange (#ff6d00) since red is reserved for failures
+
+---
+
+## 2026-06-19 (43)
+
+### Fix — Bigger fonts + YouTube color
+
+- Set `html { font-size: 17px }` — scales all rem-based sizes up proportionally
+- Bumped key elements: badge (0.68→0.74rem), wmeta/plat-name (0.72→0.78rem), table (0.8→0.88rem), tabs (0.82→0.88rem), buttons (0.75→0.82rem), log pane (0.7→0.78rem)
+- YouTube color changed from red (#ff0000/#ff7043) to orange (#ff6d00/#ffa040) — red is reserved for failures only
+
+### Fix — Media Neutek Instagram credentials restored
+
+- Credentials were wiped during previous session when workers.json was edited
+- Recovered via Graph API: `/{pageId}/instagram_accounts` → userId `17841433638931727` (medianeutek1)
+- Fresh page access token retrieved and written back to workers.json
+
+---
+
 ## 2026-06-19 (42)
 
 ### Feature — Analytics tab: platform sub-tabs, title analysis, load/refresh control

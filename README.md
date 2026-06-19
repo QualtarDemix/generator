@@ -69,51 +69,84 @@ India-focused (added for Indian audience targeting): `cricket`, `india`, `dankin
 
 ### YouTube — ACTIVE
 - 2 workers, each with separate Google Cloud project (independent 10K units/day quota)
-- worker1: Neutral Shots channel
-- worker2: Lazy Ninja channel
+- worker1: Media Neutek (`medianeutek1`) — Shorts + regular videos
+- worker2: Lazy Ninja (`lazyninja111`) — Shorts + regular videos
 - Uploads both Shorts and regular videos
-- **Earnings**: $125–1,000/month at scale (best earner)
+- **Monetization**: YouTube Partner Program (YPP) — ad revenue share
+- **Minimum to monetize**: 1,000 subscribers + 4,000 watch hours OR 10M Shorts views (90 days)
+- **CPM range**: $0.50–$4 (Shorts), $2–$8 (regular, varies by niche/geography)
+- **Payout**: monthly via AdSense, min $100 threshold
+- **Earnings**: $125–1,000/month at scale (best earner across all platforms)
 
 ### Facebook — ACTIVE
-- Uploads Reels and regular videos
+- Uploads Reels and regular videos to Facebook Pages
 - Uses Graph API v21.0
+- **Monetization**: In-stream ads (regular videos) + Reels Play bonus
+- **Minimum to monetize (In-stream ads)**: 10,000 page followers + 600,000 total minutes viewed in last 60 days
+- **Minimum to monetize (Reels bonus)**: Invite-only; Facebook selects accounts
+- **CPM range**: $0.50–$3 (Reels), $1–$5 (in-stream, US/EU traffic pays more)
+- **Payout**: monthly via bank transfer or PayPal, min $100 threshold
 - **Earnings**: $45–300/month at scale
 
 ### Dailymotion — ACTIVE
 - Simple REST API, no complex OAuth
+- **Monetization**: Dailymotion Partner Program (DPP) — ad revenue share on views
+- **Minimum to monetize**: Apply to DPP at any follower count; approval usually within 1–2 weeks
+- **CPM range**: $0.50–$2 (lower than YouTube, but no strict follower requirement)
+- **Payout**: monthly via PayPal or wire, min $100 threshold
 - **Earnings**: $50–150/month at scale
 
-### Instagram — ACTIVE (worker2 / Lazy Ninja only)
+### Instagram — ACTIVE (both workers)
 - Uses local HTTP server + ngrok on port 8090 to serve video for container URL
 - ngrok kills existing process on port conflict before starting
-- worker2 (`lazyninja111`): userId `17841412838320363`, page access token from Lazy Ninja FB page
-- worker1 (Media Neutek): Instagram credentials not set — disabled via empty `userId`/`accessToken`
-- Permalink fetched post-publish via `/{mediaId}?fields=permalink` (numeric ID is not a valid URL)
-- **Earnings**: too low to prioritize — Reels bonus is invite-only, most accounts earn almost nothing
+- worker1 (Media Neutek / `medianeutek1`): userId `17841433638931727`
+- worker2 (Lazy Ninja / `lazyninja111`): userId `17841412838320363`
+- Permalink fetched post-publish via `/{mediaId}?fields=permalink`
+- **Monetization**: Reels Play bonus (invite-only) + badges in Live
+- **Minimum to monetize**: No hard threshold, but invite only; most accounts with <100K followers earn nothing from Reels
+- **CPM range**: effectively $0 for most accounts until invited into bonus program
+- **Payout**: monthly via bank, min $25
+- **Earnings**: $40–200/month at scale — low priority until account size grows
 
 ### TikTok — PENDING REVIEW
 - App submitted for review multiple times
 - Rejections fixed: website URL, branding (ShortsAI), icon, platform type (Desktop), redirect URI, domain verification
 - Current status: resubmitted, awaiting approval
-- **Earnings**: $200–800/month at scale — biggest upside if approved
-- **Note**: TikTok Creator Rewards requires 10K followers minimum
+- **Monetization**: Creator Rewards Program (replaces Creator Fund in 2024)
+- **Minimum to monetize**: 10,000 followers + 100,000 views in last 30 days; account must be 18+
+- **CPM range**: $0.40–$1 per 1,000 views (Creator Rewards is ~5–8x higher than old Creator Fund)
+- **Payout**: via TikTok Wallet → bank/PayPal, min $10
+- **Earnings**: $200–800/month at scale — biggest upside if API approved
+- **Blocker**: TikTok Developer API review pending; Creator Rewards requires 10K followers first
 
 ### Snapchat — BUILT, INACTIVE
-- Service exists, not wired into workers
+- Service class exists (`SnapchatUploadService.java`), not wired into workers
+- **Monetization**: Snap Star Collab Studio / Story Ads revenue share — invite only
+- **Minimum to monetize**: Snap Stars program is highly selective; effectively requires 50K+ followers and Snap's invitation
+- **CPM range**: $1–$5 (inconsistent, US-heavy audience performs best)
+- **Payout**: monthly, min $100
 - **Earnings**: $30–100/month, inconsistent
 - **Status**: low priority, activate after TikTok/Instagram sorted
 
 ### Rumble — BUILT, INACTIVE
-- Service exists (`RumbleUploadService.java`)
-- No complex approval needed
+- Service class exists (`RumbleUploadService.java`)
+- No complex approval needed — easier monetization entry than YouTube
+- **Monetization**: Rumble License (they pay upfront per video) + ad revenue share
+- **Minimum to monetize**: No follower minimum for Rumble License; ad share available after approval
+- **CPM range**: $1–$10 (varies wildly; Rumble pays flat license fees for viral videos)
+- **Payout**: via PayPal, min $50
 - **Earnings**: $25–100/month
 - **Status**: ready to activate, low effort
 
 ### OK.ru — BUILT, INACTIVE
-- Service exists (`OkRuUploadService.java`)
-- Russia/CIS market
+- Service class exists (`OkRuUploadService.java`)
+- Russia/CIS market (300M+ registered users, majority Russian-speaking)
+- **Monetization**: Partner Program — ad revenue share on video views
+- **Minimum to monetize**: Apply after verification; no strict public follower minimum
+- **CPM range**: $0.20–$1 (lower CPM, but CIS audience is large)
+- **Payout**: via wire transfer or Yandex Money
 - **Earnings**: $20–80/month
-- **Status**: low priority
+- **Status**: low priority — Russian payment rails complex post-2022
 
 ### Mastodon — BUILT, INACTIVE
 - Federated social network, no monetization
@@ -165,20 +198,37 @@ India-focused (added for Indian audience targeting): `cricket`, `india`, `dankin
 
 ---
 
-## Earnings Projection (1 channel, all platforms, month 10)
+## Earnings Projection (per channel, all platforms active, month 10)
 
-| Platform | Monthly @ M10 | 10-Month Total |
-|----------|---------------|----------------|
-| YouTube | $125–1,000 | $400–4,000 |
-| TikTok | $200–800 | $400–2,500 |
-| Facebook | $45–300 | $150–1,000 |
-| Instagram | $40–200 | $100–600 |
-| Dailymotion | $50–150 | $150–500 |
-| Snapchat | $30–100 | $80–300 |
-| Rumble | $25–100 | $70–300 |
-| **Total** | **$515–2,650** | **$1,350–9,200** |
+| Platform | Status | CPM Range | Min to Earn | Monthly @ M6 | Monthly @ M10 | 10-Month Total | Key Blocker |
+|----------|--------|-----------|-------------|--------------|---------------|----------------|-------------|
+| **YouTube** | ACTIVE | $0.50–$8 | 1K subs + 4K hrs OR 10M Shorts views | $30–200 | $125–1,000 | $400–4,000 | YPP threshold |
+| **TikTok** | PENDING API | $0.40–$1 | 10K followers + 100K views/30d | $0 | $200–800 | $400–2,500 | API review + 10K followers |
+| **Facebook** | ACTIVE | $0.50–$5 | 10K followers + 600K min viewed/60d | $10–80 | $45–300 | $150–1,000 | 10K page followers |
+| **Instagram** | ACTIVE | $0–$2 | Invite-only Reels bonus | $0–20 | $40–200 | $100–600 | Invite only, <100K earns nothing |
+| **Dailymotion** | ACTIVE | $0.50–$2 | DPP approval (easy) | $15–60 | $50–150 | $150–500 | None (easiest to monetize) |
+| **Snapchat** | BUILT/INACTIVE | $1–$5 | Snap Stars invite | $0 | $30–100 | $80–300 | Invite only, 50K+ followers needed |
+| **Rumble** | BUILT/INACTIVE | $1–$10 | No minimum | $10–40 | $25–100 | $70–300 | None (activate anytime) |
+| **OK.ru** | BUILT/INACTIVE | $0.20–$1 | Partner approval | $5–20 | $20–80 | $50–200 | Russian payment rails |
+| **Total (active)** | — | — | — | **$55–360** | **$260–1,750** | — | |
+| **Total (all)** | — | — | — | **$65–420** | **$515–2,730** | **$1,400–9,300** | |
 
-Realistic landing zone: **$800–1,200/month by month 10** if pipeline runs cleanly.
+### CPM Notes
+- **CPM** = cost per 1,000 ad impressions (what advertisers pay). Creator receives ~45–55% of this.
+- US/EU/AU traffic pays 3–10x more than IN/SEA traffic. Our India-focused subreddits drive volume but lower CPM.
+- Shorts CPM ($0.50–$1.50) is much lower than regular video CPM ($2–$8) — but Shorts drive subscriber growth faster.
+- Rumble pays a flat **license fee** per viral video (can be $50–$500 for a single clip) on top of ad share.
+
+### Milestone Summary
+| Milestone | Target | Estimated Month |
+|-----------|--------|-----------------|
+| YouTube YPP eligible | 1K subs + 4K watch hrs | M4–M6 |
+| TikTok monetization eligible | 10K followers | M5–M8 (if API approved) |
+| Facebook In-stream ads eligible | 10K page followers + 600K min | M6–M9 |
+| Rumble revenue share active | Activate now (no minimum) | M1 |
+| Full stack earning | All active platforms monetizing | M8–M12 |
+
+Realistic landing zone: **$800–1,200/month by month 10** (2 workers, all active platforms).
 
 ---
 

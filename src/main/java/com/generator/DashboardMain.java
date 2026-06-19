@@ -40,6 +40,18 @@ public class DashboardMain {
     private static ObjectMapper        mapper;
     private static WorkerConfig[]      workerConfigs;
 
+    // ── Analytics background cache ────────────────────────────────────────
+    private static volatile String  perfCache   = null;   // null = never fetched
+    private static volatile boolean perfLoading = false;
+    private static final java.util.concurrent.ExecutorService perfExec =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "perf-fetch");
+            t.setDaemon(true);
+            return t;
+        });
+    private static final java.util.List<String> anaLog =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+
     // ── Startup ───────────────────────────────────────────────────────────
 
     public static void main(String[] args) throws Exception {
@@ -77,7 +89,18 @@ public class DashboardMain {
         server.createContext("/api/downloads",     ex -> serveJson(ex, downloadsJson()));
         server.createContext("/api/failures",      ex -> serveJson(ex, failuresJson()));
         server.createContext("/api/platform-stats",ex -> serveJson(ex, platformStatsJson()));
-        server.createContext("/api/performance",   ex -> serveJson(ex, performanceJson()));
+        server.createContext("/api/performance",         ex -> serveJson(ex, performanceJson(false)));
+        server.createContext("/api/performance/refresh", ex -> serveJson(ex, performanceJson(true)));
+        server.createContext("/api/ana/log",             ex -> {
+            try {
+                ObjectNode n = mapper.createObjectNode();
+                ArrayNode lines = mapper.createArrayNode();
+                anaLog.forEach(lines::add);
+                n.set("lines", lines);
+                n.put("loading", perfLoading);
+                serveJson(ex, mapper.writeValueAsString(n));
+            } catch (Exception e) { serveJson(ex, "{}"); }
+        });
         server.createContext("/api/log",           ex -> serveJson(ex, logLines(ex)));
 
         // Per-worker controls: /api/worker/{id}/run|force|stop
@@ -104,6 +127,9 @@ public class DashboardMain {
 
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
+        try { new ProcessBuilder("open", "http://localhost:" + PORT).start(); } catch (Exception ignored) {}
+        // Pre-warm analytics cache in background so first tab open is instant
+        performanceJson(false);
     }
 
     // ── HTTP helpers ──────────────────────────────────────────────────────
@@ -329,21 +355,25 @@ public class DashboardMain {
 
     private static String uploadsJson() {
         try {
-            // Source thumbnail lookup from metadata
+            // Source thumbnail lookup + origin source from metadata
             Map<String, String> thumbMap    = new HashMap<>();
             Map<String, String> videoUrlMap = new HashMap<>();
+            Map<String, String> sourceMap   = new HashMap<>(); // filename → bluesky/reddit/etc.
             for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
-                JsonNode videos = mapper.readTree(metaFile.toFile());
-                if (!videos.isArray()) continue;
-                for (JsonNode v : videos) {
-                    String file = v.path("downloadedFile").asText("");
-                    if (!file.isEmpty()) {
-                        thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
-                        videoUrlMap.put(file, v.path("videoUrl").asText(""));
+                try {
+                    JsonNode videos = mapper.readTree(metaFile.toFile());
+                    if (!videos.isArray()) continue;
+                    for (JsonNode v : videos) {
+                        String file = v.path("downloadedFile").asText("");
+                        if (!file.isEmpty()) {
+                            thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
+                            videoUrlMap.put(file, v.path("videoUrl").asText(""));
+                            sourceMap.put(file,   source);
+                        }
                     }
-                }
+                } catch (Exception ignored) {}
             }
 
             Map<String, List<ObjectNode>> byDate = new TreeMap<>(Comparator.reverseOrder());
@@ -365,6 +395,7 @@ public class DashboardMain {
                         u.put("hashtags",     item.isObject() ? item.path("hashtags").asText("") : "");
                         u.put("thumbnailUrl", thumbMap.getOrDefault(file, ""));
                         u.put("videoUrl",     videoUrlMap.getOrDefault(file, ""));
+                        u.put("source",       sourceMap.getOrDefault(file, ""));
                         String d = "unknown";
                         try { d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString(); } catch (Exception ignored) {}
                         byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(u);
@@ -623,175 +654,263 @@ public class DashboardMain {
         } catch (Exception e) { return "[]"; }
     }
 
-    // ── /api/performance — real platform analytics ────────────────────────
+    // ── /api/performance — real platform analytics (background-cached) ───
 
-    private static String performanceJson() {
+    private static String performanceJson(boolean forceRefresh) {
+        if (forceRefresh) { perfCache = null; anaLog.clear(); }
+        if (!perfLoading && perfCache == null) {
+            perfLoading = true;
+            anaLog.clear();
+            perfExec.submit(() -> {
+                try   { perfCache = computePerformanceJson(); }
+                catch (Exception e) { perfCache = "{}"; System.out.println("[Analytics] Fatal: " + e.getMessage()); }
+                finally { perfLoading = false; }
+            });
+        }
+        // Return immediately — null means first fetch not done yet
+        if (perfCache == null) return "{\"loading\":true}";
+        return perfCache;
+    }
+
+    private static String computePerformanceJson() {
         try {
+            System.out.println("[Analytics] Starting parallel fetch from all platform APIs...");
             ObjectNode result = mapper.createObjectNode();
-            ArrayNode ytArr = mapper.createArrayNode();
-            ArrayNode fbArr = mapper.createArrayNode();
-            ArrayNode igArr = mapper.createArrayNode();
+
+            // Build filename → download-source map (bluesky/reddit/dailymotion/twitch)
+            Map<String, String> sourceMap = new HashMap<>();
+            for (String src : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+                Path mp = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
+                if (!Files.exists(mp)) continue;
+                try {
+                    JsonNode mvs = mapper.readTree(mp.toFile());
+                    if (mvs.isArray()) for (JsonNode mv : mvs) {
+                        String f = mv.path("downloadedFile").asText("");
+                        if (!f.isEmpty()) sourceMap.put(f, src);
+                    }
+                } catch (Exception ignored) {}
+            }
 
             okhttp3.OkHttpClient http = new okhttp3.OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(15))
                 .readTimeout(Duration.ofSeconds(20)).build();
 
+            // Thread-safe result lists — each worker task appends its ObjectNode
+            List<ObjectNode> ytList = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<ObjectNode> fbList = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<ObjectNode> igList = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<ObjectNode> dmList = java.util.Collections.synchronizedList(new ArrayList<>());
+
+            java.util.concurrent.ExecutorService exec =
+                java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, workerConfigs.length * 4));
+            List<java.util.concurrent.CompletableFuture<Void>> futures = new ArrayList<>();
+
             for (WorkerConfig cfg : workerConfigs) {
                 if (!cfg.isEnabled()) continue;
+
+                // Read log once per worker (cheap, local file)
                 Path logPath = Path.of("./media/upload_log_" + cfg.id() + ".json");
-                JsonNode log = Files.exists(logPath) ? mapper.readTree(logPath.toFile()) : mapper.createObjectNode();
+                JsonNode log;
+                try { log = Files.exists(logPath) ? mapper.readTree(logPath.toFile()) : mapper.createObjectNode(); }
+                catch (Exception e) { log = mapper.createObjectNode(); }
+                final JsonNode workerLog = log;
+                final String wid = cfg.id(), wname = cfg.name();
 
-                // ── YouTube ───────────────────────────────────────────
-                List<String> ytIds = new ArrayList<>();
-                Map<String, String> ytTimes    = new LinkedHashMap<>();
-                Map<String, String> ytHashtags = new LinkedHashMap<>();
-                log.path("uploads").fields().forEachRemaining(e -> {
-                    for (JsonNode item : e.getValue()) {
-                        if (!item.path("platform").asText("").startsWith("youtube")) continue;
-                        String id = extractYouTubeId(item.path("url").asText(""));
-                        if (id != null && !ytTimes.containsKey(id)) {
-                            ytTimes.put(id, item.path("uploadedAt").asText(""));
-                            ytHashtags.put(id, item.path("hashtags").asText(""));
-                        }
-                        if (id != null && !ytIds.contains(id)) ytIds.add(id);
-                    }
-                });
-                if (!ytIds.isEmpty() && cfg.youtube() != null) {
-                    try {
-                        YouTube yt = buildYouTubeClient(cfg.youtube().tokenDir(), cfg.youtube().resolvedSecretsFile());
-                        ObjectNode wn = mapper.createObjectNode();
-                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
-                        ArrayNode videos = mapper.createArrayNode();
-                        long totViews = 0, totLikes = 0, totComments = 0;
-                        for (int i = 0; i < ytIds.size(); i += 50) {
-                            List<String> batch = ytIds.subList(i, Math.min(i + 50, ytIds.size()));
-                            var resp = yt.videos().list(List.of("statistics", "snippet")).setId(batch).execute();
-                            for (var v : resp.getItems()) {
-                                long views = 0, likes = 0, coms = 0;
-                                if (v.getStatistics() != null) {
-                                    views = v.getStatistics().getViewCount()    != null ? v.getStatistics().getViewCount().longValue()    : 0;
-                                    likes = v.getStatistics().getLikeCount()    != null ? v.getStatistics().getLikeCount().longValue()    : 0;
-                                    coms  = v.getStatistics().getCommentCount() != null ? v.getStatistics().getCommentCount().longValue() : 0;
-                                }
-                                ObjectNode vn = mapper.createObjectNode();
-                                vn.put("id", v.getId());
-                                vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
-                                vn.put("at", ytTimes.getOrDefault(v.getId(), ""));
-                                vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
-                                if (v.getSnippet() != null) {
-                                    vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
-                                    String catId = v.getSnippet().getCategoryId();
-                                    if (catId != null && !catId.isEmpty()) vn.put("categoryId", catId);
-                                    if (v.getSnippet().getTags() != null) {
-                                        ArrayNode tagsNode = mapper.createArrayNode();
-                                        v.getSnippet().getTags().stream().limit(15).forEach(tagsNode::add);
-                                        vn.set("tags", tagsNode);
+                // ── YouTube (parallel) ────────────────────────────────
+                if (cfg.youtube() != null) {
+                    final WorkerConfig fCfg = cfg;
+                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                        try {
+                            List<String> ytIds = new ArrayList<>();
+                            Map<String, String> ytTimes    = new LinkedHashMap<>();
+                            Map<String, String> ytHashtags = new LinkedHashMap<>();
+                            Map<String, String> ytSource   = new LinkedHashMap<>();
+                            workerLog.path("uploads").fields().forEachRemaining(e -> {
+                                String filename = e.getKey();
+                                String fileSrc  = sourceMap.getOrDefault(filename, "");
+                                for (JsonNode item : e.getValue()) {
+                                    if (!item.path("platform").asText("").startsWith("youtube")) continue;
+                                    String id = extractYouTubeId(item.path("url").asText(""));
+                                    if (id != null && !ytTimes.containsKey(id)) {
+                                        ytTimes.put(id, item.path("uploadedAt").asText(""));
+                                        ytHashtags.put(id, item.path("hashtags").asText(""));
+                                        ytSource.put(id, fileSrc);
                                     }
-                                    var th = v.getSnippet().getThumbnails();
-                                    if (th != null && th.getMedium() != null) vn.put("thumb", th.getMedium().getUrl());
-                                    else if (th != null && th.getDefault() != null) vn.put("thumb", th.getDefault().getUrl());
+                                    if (id != null && !ytIds.contains(id)) ytIds.add(id);
                                 }
-                                vn.put("hashtags", ytHashtags.getOrDefault(v.getId(), ""));
-                                videos.add(vn);
-                                totViews += views; totLikes += likes; totComments += coms;
+                            });
+                            if (ytIds.isEmpty()) { System.out.println("[YouTube/" + wid + "] No uploaded videos in log."); return; }
+                            System.out.println("[YouTube/" + wid + "] Fetching stats for " + ytIds.size() + " videos...");
+                            YouTube yt = buildYouTubeClient(fCfg.youtube().tokenDir(), fCfg.youtube().resolvedSecretsFile());
+                            ObjectNode wn = mapper.createObjectNode();
+                            wn.put("workerId", wid); wn.put("workerName", wname);
+                            ArrayNode videos = mapper.createArrayNode();
+                            long totViews = 0, totLikes = 0, totComments = 0;
+                            for (int i = 0; i < ytIds.size(); i += 50) {
+                                List<String> batch = ytIds.subList(i, Math.min(i + 50, ytIds.size()));
+                                var resp = yt.videos().list(List.of("statistics", "snippet")).setId(batch).execute();
+                                for (var v : resp.getItems()) {
+                                    long views = 0, likes = 0, coms = 0;
+                                    if (v.getStatistics() != null) {
+                                        views = v.getStatistics().getViewCount()    != null ? v.getStatistics().getViewCount().longValue()    : 0;
+                                        likes = v.getStatistics().getLikeCount()    != null ? v.getStatistics().getLikeCount().longValue()    : 0;
+                                        coms  = v.getStatistics().getCommentCount() != null ? v.getStatistics().getCommentCount().longValue() : 0;
+                                    }
+                                    ObjectNode vn = mapper.createObjectNode();
+                                    vn.put("id", v.getId());
+                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                    vn.put("at", ytTimes.getOrDefault(v.getId(), ""));
+                                    vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
+                                    if (v.getSnippet() != null) {
+                                        vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
+                                        String catId = v.getSnippet().getCategoryId();
+                                        if (catId != null && !catId.isEmpty()) vn.put("categoryId", catId);
+                                        if (v.getSnippet().getTags() != null) {
+                                            ArrayNode tagsNode = mapper.createArrayNode();
+                                            v.getSnippet().getTags().stream().limit(15).forEach(tagsNode::add);
+                                            vn.set("tags", tagsNode);
+                                        }
+                                        var th = v.getSnippet().getThumbnails();
+                                        if (th != null && th.getMedium() != null) vn.put("thumb", th.getMedium().getUrl());
+                                        else if (th != null && th.getDefault() != null) vn.put("thumb", th.getDefault().getUrl());
+                                    }
+                                    vn.put("hashtags", ytHashtags.getOrDefault(v.getId(), ""));
+                                    vn.put("source",   ytSource.getOrDefault(v.getId(), ""));
+                                    videos.add(vn);
+                                    totViews += views; totLikes += likes; totComments += coms;
+                                }
                             }
-                        }
-                        List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
-                        sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
-                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
-                        wn.put("totalViews", totViews); wn.put("totalLikes", totLikes); wn.put("totalComments", totComments);
-                        wn.set("videos", top); ytArr.add(wn);
-                    } catch (Exception ignored) {}
+                            List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
+                            sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
+                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                            wn.put("totalViews", totViews); wn.put("totalLikes", totLikes); wn.put("totalComments", totComments);
+                            wn.set("videos", top); ytList.add(wn);
+                            System.out.println("[YouTube/" + wid + "] Done — " + totViews + " total views across " + ytIds.size() + " videos.");
+                        } catch (Exception e) { System.out.println("[YouTube/" + wid + "] Error: " + e.getMessage()); }
+                    }, exec));
                 }
 
-                // ── Facebook ──────────────────────────────────────────
+                // ── Facebook (parallel) ───────────────────────────────
                 if (cfg.facebook() != null && cfg.facebook().isConfigured()) {
-                    try {
-                        String pageToken = getFbPageToken(cfg.facebook().pageId(), cfg.facebook().userToken(), http);
-                        okhttp3.Request req = new okhttp3.Request.Builder()
-                            .url("https://graph.facebook.com/v19.0/" + cfg.facebook().pageId()
-                                + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=20&access_token=" + pageToken)
-                            .get().build();
-                        ObjectNode wn = mapper.createObjectNode();
-                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
-                        ArrayNode videos = mapper.createArrayNode();
-                        long totViews = 0, totLikes = 0;
-                        try (okhttp3.Response r = http.newCall(req).execute()) {
-                            JsonNode json = mapper.readTree(r.body().string());
-                            for (JsonNode v : json.path("data")) {
-                                long views = v.path("views").asLong(0);
-                                long likes = v.path("likes").path("summary").path("total_count").asLong(0);
-                                long coms  = v.path("comments").path("summary").path("total_count").asLong(0);
-                                String desc = v.path("description").asText("");
-                                ObjectNode vn = mapper.createObjectNode();
-                                vn.put("id", v.path("id").asText(""));
-                                vn.put("title", desc.length() > 80 ? desc.substring(0, 80) : desc);
-                                vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
-                                vn.put("at", v.path("created_time").asText(""));
-                                vn.put("url", "https://www.facebook.com/watch?v=" + v.path("id").asText(""));
-                                videos.add(vn); totViews += views; totLikes += likes;
+                    final WorkerConfig fCfg = cfg;
+                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                        try {
+                            System.out.println("[Facebook/" + wid + "] Fetching page videos...");
+                            // Build fbId → source from upload log
+                            Map<String, String> fbIdToSource = new HashMap<>();
+                            workerLog.path("uploads").fields().forEachRemaining(e -> {
+                                String filename = e.getKey();
+                                String fileSrc  = sourceMap.getOrDefault(filename, "");
+                                for (JsonNode item : e.getValue()) {
+                                    if (!item.path("platform").asText("").startsWith("facebook")) continue;
+                                    String url = item.path("url").asText("");
+                                    String fbId = url.contains("v=") ? url.substring(url.indexOf("v=") + 2) : "";
+                                    if (!fbId.isEmpty()) fbIdToSource.put(fbId, fileSrc);
+                                }
+                            });
+                            String pageToken = getFbPageToken(fCfg.facebook().pageId(), fCfg.facebook().userToken(), http);
+                            okhttp3.Request req = new okhttp3.Request.Builder()
+                                .url("https://graph.facebook.com/v19.0/" + fCfg.facebook().pageId()
+                                    + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=20&access_token=" + pageToken)
+                                .get().build();
+                            ObjectNode wn = mapper.createObjectNode();
+                            wn.put("workerId", wid); wn.put("workerName", wname);
+                            ArrayNode videos = mapper.createArrayNode();
+                            long totViews = 0, totLikes = 0;
+                            try (okhttp3.Response r = http.newCall(req).execute()) {
+                                JsonNode json = mapper.readTree(r.body().string());
+                                for (JsonNode v : json.path("data")) {
+                                    long views = v.path("views").asLong(0);
+                                    long likes = v.path("likes").path("summary").path("total_count").asLong(0);
+                                    long coms  = v.path("comments").path("summary").path("total_count").asLong(0);
+                                    String desc = v.path("description").asText("");
+                                    String fbId = v.path("id").asText("");
+                                    ObjectNode vn = mapper.createObjectNode();
+                                    vn.put("id", fbId);
+                                    vn.put("title", desc.length() > 80 ? desc.substring(0, 80) : desc);
+                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                    vn.put("at", v.path("created_time").asText(""));
+                                    vn.put("url", "https://www.facebook.com/watch?v=" + fbId);
+                                    vn.put("source", fbIdToSource.getOrDefault(fbId, ""));
+                                    videos.add(vn); totViews += views; totLikes += likes;
+                                }
                             }
-                        }
-                        List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
-                        sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
-                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
-                        wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
-                        wn.set("videos", top); fbArr.add(wn);
-                    } catch (Exception ignored) {}
+                            List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
+                            sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
+                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                            wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
+                            wn.set("videos", top); fbList.add(wn);
+                            System.out.println("[Facebook/" + wid + "] Done — " + totViews + " total views.");
+                        } catch (Exception e) { System.out.println("[Facebook/" + wid + "] Error: " + e.getMessage()); }
+                    }, exec));
                 }
 
-                // ── Instagram ─────────────────────────────────────────
-                if (cfg.instagram() != null && cfg.instagram().isConfigured()) {
-                    try {
-                        String tok = cfg.instagram().accessToken();
-                        String uid = cfg.instagram().userId();
-                        okhttp3.Request req = new okhttp3.Request.Builder()
-                            .url("https://graph.facebook.com/v21.0/" + uid
-                                + "/media?fields=id,like_count,comments_count,media_type,timestamp,permalink,thumbnail_url&limit=20&access_token=" + tok)
-                            .get().build();
-                        ObjectNode wn = mapper.createObjectNode();
-                        wn.put("workerId", cfg.id()); wn.put("workerName", cfg.name());
-                        ArrayNode posts = mapper.createArrayNode();
-                        long totLikes = 0, totComs = 0, totPlays = 0;
-                        try (okhttp3.Response r = http.newCall(req).execute()) {
-                            JsonNode json = mapper.readTree(r.body().string());
-                            for (JsonNode p : json.path("data")) {
-                                String mid   = p.path("id").asText("");
-                                long likes   = p.path("like_count").asLong(0);
-                                long coms    = p.path("comments_count").asLong(0);
-                                long plays   = 0;
-                                try {
-                                    okhttp3.Request ir = new okhttp3.Request.Builder()
-                                        .url("https://graph.facebook.com/v21.0/" + mid + "/insights?metric=video_views&access_token=" + tok)
-                                        .get().build();
-                                    try (okhttp3.Response rv = http.newCall(ir).execute()) {
-                                        JsonNode ins = mapper.readTree(rv.body().string());
-                                        for (JsonNode m : ins.path("data"))
-                                            if ("video_views".equals(m.path("name").asText("")))
-                                                plays = m.path("values").path(0).path("value").asLong(0);
-                                    }
-                                } catch (Exception ignored2) {}
-                                ObjectNode pn = mapper.createObjectNode();
-                                pn.put("id", mid); pn.put("likes", likes); pn.put("comments", coms);
-                                pn.put("plays", plays); pn.put("type", p.path("media_type").asText(""));
-                                pn.put("at", p.path("timestamp").asText(""));
-                                pn.put("url", p.path("permalink").asText(""));
-                                pn.put("thumb", p.path("thumbnail_url").asText(""));
-                                posts.add(pn); totLikes += likes; totComs += coms; totPlays += plays;
+                // Instagram skipped in analytics — unreliable, no view counts
+
+                // ── Dailymotion (parallel) ────────────────────────────
+                if (cfg.dailymotion() != null && cfg.dailymotion().isConfigured()) {
+                    final WorkerConfig fCfg = cfg;
+                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                        try {
+                            Path dmTokenPath = Path.of(fCfg.dailymotion().tokenFile());
+                            if (!Files.exists(dmTokenPath)) { System.out.println("[Dailymotion/" + wid + "] Token file missing."); return; }
+                            JsonNode dmTok = mapper.readTree(dmTokenPath.toFile());
+                            String dmAccess = dmTok.path("access_token").asText("");
+                            if (dmAccess.isEmpty()) { System.out.println("[Dailymotion/" + wid + "] No access token."); return; }
+                            System.out.println("[Dailymotion/" + wid + "] Fetching videos...");
+                            okhttp3.Request req = new okhttp3.Request.Builder()
+                                .url("https://api.dailymotion.com/me/videos?fields=id,title,views_total,likes_total,comments_total,created_time&limit=20&access_token=" + dmAccess)
+                                .get().build();
+                            ObjectNode wn = mapper.createObjectNode();
+                            wn.put("workerId", wid); wn.put("workerName", wname);
+                            ArrayNode videos = mapper.createArrayNode();
+                            long totViews = 0, totLikes = 0;
+                            try (okhttp3.Response r = http.newCall(req).execute()) {
+                                JsonNode json = mapper.readTree(r.body().string());
+                                for (JsonNode v : json.path("list")) {
+                                    long views = v.path("views_total").asLong(0);
+                                    long likes = v.path("likes_total").asLong(0);
+                                    long coms  = v.path("comments_total").asLong(0);
+                                    ObjectNode vn = mapper.createObjectNode();
+                                    vn.put("id", v.path("id").asText(""));
+                                    vn.put("title", v.path("title").asText(""));
+                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                    long dmTs = v.path("created_time").asLong(0);
+                                    vn.put("at", dmTs > 0 ? java.time.Instant.ofEpochSecond(dmTs).toString() : "");
+                                    vn.put("url", "https://www.dailymotion.com/video/" + v.path("id").asText(""));
+                                    videos.add(vn); totViews += views; totLikes += likes;
+                                }
                             }
-                        }
-                        List<JsonNode> sorted = new ArrayList<>(); posts.forEach(sorted::add);
-                        sorted.sort((a, b) -> Long.compare(b.path("plays").asLong() + b.path("likes").asLong(),
-                                                            a.path("plays").asLong() + a.path("likes").asLong()));
-                        ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
-                        wn.put("totalLikes", totLikes); wn.put("totalComments", totComs); wn.put("totalPlays", totPlays);
-                        wn.set("posts", top); igArr.add(wn);
-                    } catch (Exception ignored) {}
+                            List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
+                            sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
+                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                            wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
+                            wn.set("videos", top); dmList.add(wn);
+                            System.out.println("[Dailymotion/" + wid + "] Done — " + totViews + " total views.");
+                        } catch (Exception e) { System.out.println("[Dailymotion/" + wid + "] Error: " + e.getMessage()); }
+                    }, exec));
                 }
             }
-            result.set("youtube", ytArr); result.set("facebook", fbArr); result.set("instagram", igArr);
+
+            // Wait for all platform fetches (max 60s)
+            System.out.println("[Analytics] Waiting for " + futures.size() + " platform tasks...");
+            java.util.concurrent.CompletableFuture.allOf(futures.toArray(new java.util.concurrent.CompletableFuture[0]))
+                .get(60, java.util.concurrent.TimeUnit.SECONDS);
+            exec.shutdown();
+
+            ArrayNode ytArr = mapper.createArrayNode(); ytList.forEach(ytArr::add);
+            ArrayNode fbArr = mapper.createArrayNode(); fbList.forEach(fbArr::add);
+            ArrayNode igArr = mapper.createArrayNode(); igList.forEach(igArr::add);
+            ArrayNode dmArr = mapper.createArrayNode(); dmList.forEach(dmArr::add);
+
+            result.set("youtube", ytArr); result.set("facebook", fbArr);
+            result.set("instagram", igArr); result.set("dailymotion", dmArr);
+            System.out.println("[Analytics] All done.");
             return mapper.writeValueAsString(result);
-        } catch (Exception e) { return "{}"; }
+        } catch (Exception e) {
+            System.out.println("[Analytics] Fatal error: " + e.getMessage());
+            return "{}";
+        }
     }
 
     private static String getFbPageToken(String pageId, String userToken, okhttp3.OkHttpClient http) throws Exception {
@@ -931,8 +1050,9 @@ public class DashboardMain {
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%231a1a2e'/><polygon points='35,25 35,75 75,50' fill='none' stroke='%23fff' stroke-width='6' stroke-linejoin='round'/><rect x='20' y='82' width='60' height='5' rx='2' fill='%23e94560'/></svg>">
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 17px; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-       background: #0d0d1a; color: #e0e0f0; min-height: 100vh; }
+       background: #0d0d1a; color: #e0e0f0; min-height: 100vh; font-size: 1rem; }
 
 /* ── Header ─────────────────────────────────────────────────────────── */
 header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: center;
@@ -958,7 +1078,7 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
 /* ── Tabs ────────────────────────────────────────────────────────────── */
 .tab-bar { background: #1a1a2e; padding: 0 20px; border-bottom: 1px solid #1e1e36;
            display: flex; gap: 2px; }
-.tab { padding: 9px 16px; cursor: pointer; font-size: 0.82rem; color: #666;
+.tab { padding: 10px 18px; cursor: pointer; font-size: 0.88rem; color: #666;
        border-bottom: 2px solid transparent; transition: color .2s; user-select: none; }
 .tab:hover { color: #aaa; }
 .tab.active { color: #e94560; border-bottom-color: #e94560; }
@@ -988,7 +1108,7 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
                font-size: 1rem; flex-shrink: 0; }
 .thread-title { font-size: 0.95rem; font-weight: 700; }
 .thread-id    { font-size: 0.7rem; color: #555; }
-.badge { font-size: 0.68rem; padding: 2px 7px; border-radius: 8px; font-weight: 700;
+.badge { font-size: 0.74rem; padding: 2px 8px; border-radius: 8px; font-weight: 700;
          letter-spacing: .5px; margin-left: auto; flex-shrink: 0; }
 .badge.IDLE     { background: #0e2a0e; color: #4caf50; }
 .badge.RUNNING  { background: #0e2a0e; color: #8bc34a; animation: pulse 1.2s infinite; }
@@ -1001,14 +1121,14 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
 .plat-section { display: flex; flex-direction: column; gap: 4px; }
 .plat-row { display: flex; align-items: center; gap: 6px; }
 .plat-ico  { width: 20px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
-.plat-name { font-size: 0.72rem; color: #666; width: 96px; flex-shrink: 0; }
+.plat-name { font-size: 0.78rem; color: #666; width: 96px; flex-shrink: 0; }
 .bar-track { flex: 1; height: 6px; background: #1e1e40; border-radius: 3px; overflow: hidden; }
 .bar-fill  { height: 100%; border-radius: 3px; transition: width .4s; background: #e94560; }
 .bar-fill.full { background: #333 !important; }
 .bar-n { font-size: 0.68rem; color: #555; width: 28px; text-align: right; flex-shrink: 0; }
 
 /* ── Worker meta ──────────────────────────────────────────────────────── */
-.wmeta { font-size: 0.72rem; color: #555; display: flex; flex-direction: column; gap: 2px; }
+.wmeta { font-size: 0.78rem; color: #555; display: flex; flex-direction: column; gap: 2px; }
 .wmeta .mrow { display: flex; align-items: center; gap: 5px; }
 .wmeta .mrow .mi { font-size: 0.75rem; }
 .wmeta .err { color: #ef5350; }
@@ -1025,8 +1145,8 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
 
 /* ── Worker buttons ───────────────────────────────────────────────────── */
 .wbtns { display: flex; gap: 6px; flex-wrap: wrap; }
-.btn { padding: 5px 12px; border-radius: 6px; border: none; cursor: pointer;
-       font-size: 0.75rem; font-weight: 600; transition: opacity .15s; }
+.btn { padding: 6px 14px; border-radius: 6px; border: none; cursor: pointer;
+       font-size: 0.82rem; font-weight: 600; transition: opacity .15s; }
 .btn:hover { opacity: .82; }
 .btn-run     { background: #e94560; color: #fff; }
 .btn-force   { background: #e65c00; color: #fff; }
@@ -1058,7 +1178,7 @@ header { background: #1a1a2e; padding: 10px 20px; display: flex; align-items: ce
 .worker-card.disabled-card .thread-id { opacity: 0.3; filter: grayscale(0.8); }
 
 /* ── Tables ────────────────────────────────────────────────────────────── */
-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
 th { background: #141428; padding: 7px 10px; text-align: left; color: #555;
      border-bottom: 1px solid #1e1e36; font-weight: 600; }
 td { padding: 7px 10px; border-bottom: 1px solid #111124; vertical-align: top; }
@@ -1075,6 +1195,12 @@ tr:hover td { background: #111122; }
             margin: 1px 1px; }
 .date-hdr { background: #0d0d1e; color: #444; padding: 5px 10px;
             font-size: 0.7rem; font-weight: 700; letter-spacing: 1px; }
+.src-badge { display:inline-block; padding:1px 6px; border-radius:6px; font-size:.62rem;
+             font-weight:700; text-transform:uppercase; letter-spacing:.5px; margin-left:4px; }
+.src-reddit { background:#1a1008; color:#ff6314; }
+.src-bluesky { background:#06101a; color:#0085ff; }
+.src-dailymotion { background:#060f1a; color:#0066dc; }
+.src-twitch { background:#0f0a1a; color:#9146ff; }
 .fail-row td { background: #130808; }
 
 /* ── Pool stats ─────────────────────────────────────────────────────── */
@@ -1165,7 +1291,12 @@ tr:hover td { background: #111122; }
 .ana-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr));
                 gap: 12px; margin-bottom: 22px; }
 .ana-overview-card { background: #141428; border-radius: 12px; padding: 14px 16px;
-                     border: 1px solid #1e1e3a; }
+                     border: 1px solid #1e1e3a; transition: border-color .2s, background .2s; }
+.ana-overview-card:hover { background: #1a1a34; border-color: #2a2a5a; }
+.ana-ov-active { background: #181830 !important; border-color: #3a3a6a !important; }
+.ana-refresh-card { display: flex; flex-direction: column; align-items: center;
+                    justify-content: center; min-height: 80px; border-color: #1e1e3a !important; }
+.ana-refresh-card:hover { background: #1a1a34 !important; }
 .ana-ov-name { font-size: 0.8rem; font-weight: 700; color: #666; margin-bottom: 10px;
                display: flex; align-items: center; gap: 6px; }
 .ana-ov-stats { display: flex; gap: 16px; }
@@ -1200,7 +1331,7 @@ tr:hover td { background: #111122; }
            border-bottom: 2px solid transparent; user-select: none; transition: color .2s; white-space: nowrap; }
 .log-tab:hover { color: #aaa; }
 .log-tab.active { color: #e94560; border-bottom-color: #e94560; }
-.log-pane { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.7rem;
+.log-pane { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.78rem;
             color: #556; padding: 10px 14px; height: 280px; overflow-y: auto; line-height: 1.6; }
 .log-pane .lok  { color: #4caf50; }
 .log-pane .lerr { color: #ef5350; }
@@ -1615,14 +1746,15 @@ async function loadUploads() {
       const img = srcThumb
         ? `<a href="${u.url||u.videoUrl||'#'}" target="_blank"><img class="thumb" src="${srcThumb}" loading="lazy"></a>`
         : `<a href="${u.url||'#'}" target="_blank"><div class="thumb-ph">${cfg ? `<img src="${cfg[0]}" width="28" height="28" style="border-radius:6px;opacity:.7">` : '?'}</div></a>`;
-      const tags = (u.hashtags||'').trim();
-      const desc = (u.description||'').trim();
+      const tags    = (u.hashtags||'').trim();
+      const desc    = (u.description||'').trim();
+      const srcHtml = u.source ? `<span class="src-badge src-${u.source}">${u.source}</span>` : '';
       return `<tr>
         <td style="padding:6px 10px">${img}</td>
-        <td>${platTag(u.platform)}</td>
+        <td>${platTag(u.platform)}${srcHtml}</td>
         <td>
           <div style="font-size:.82rem">${esc(u.title)}</div>
-          ${desc ? `<div style="font-size:.68rem;color:#555;margin-top:2px">${esc(desc.substring(0,120))}${desc.length>120?'…':''}</div>` : ''}
+          ${desc ? `<div style="font-size:.68rem;color:#555;margin-top:2px">${esc(desc.substring(0,120))}${desc.length>120?'\u2026':''}</div>` : ''}
           ${tags ? `<div style="font-size:.65rem;color:#4caf50;margin-top:2px">${esc(tags)}</div>` : ''}
         </td>
         <td style="font-size:.7rem;color:#555;white-space:nowrap">${fmt(u.uploadedAt)}</td>
@@ -1825,30 +1957,43 @@ let _anaTab      = 'yt';
 let _anaFetchedAt = null;
 
 function loadAnalytics() {
-  const container = document.getElementById('ana-content');
-  if (!_anaData) {
-    // Don't auto-fetch — show a load button
-    container.innerHTML = `<div style="padding:40px;text-align:center">
-      <button class="ana-load-btn" onclick="fetchAnalytics()">Load Analytics</button>
-      <div style="font-size:.68rem;color:#444;margin-top:10px">Pulls live data from YouTube / Facebook / Instagram APIs</div>
-    </div>`;
-    return;
-  }
-  renderAnaTab(_anaTab);
+  if (_anaData) { renderAnaTab(_anaTab); return; }
+  fetchAnalytics();
 }
 
 async function fetchAnalytics() {
   const container = document.getElementById('ana-content');
-  container.innerHTML = '<div class="live-empty" style="color:#555">Fetching from platform APIs…</div>';
-  _anaData = await api('/api/performance');
-  if (!_anaData) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to load.</div>'; return; }
-  _anaFetchedAt = new Date();
-  renderAnaTab(_anaTab);
+  container.innerHTML = '<div class="live-empty" style="color:#888">Fetching from platform APIs\u2026 check the Logs tab for progress.</div>';
+  await api('/api/performance');
+  let attempts = 0;
+  const poll = async () => {
+    const d = await api('/api/performance');
+    if (!d) { container.innerHTML = '<div class="live-empty" style="color:#ef5350">Failed to reach server.</div>'; return; }
+    if (d.loading) {
+      attempts++;
+      if (attempts > 45) {
+        container.innerHTML = '<div class="live-empty" style="color:#ff9800">Analytics fetch is taking very long. Try clicking Refresh in the Analytics tab overview once data loads, or check Logs for errors.</div>';
+        return;
+      }
+      setTimeout(poll, 2000); return;
+    }
+    _anaData = d; _anaFetchedAt = new Date(); renderAnaTab(_anaTab);
+  };
+  poll();
 }
 
 function refreshAnalytics() {
-  _anaData = null;
-  fetchAnalytics();
+  _anaData = null; _anaFetchedAt = null;
+  const container = document.getElementById('ana-content');
+  container.innerHTML = '<div class="live-empty" style="color:#888">Refreshing\u2026 check the Logs tab for progress.</div>';
+  api('/api/performance/refresh').then(() => {
+    const poll = async () => {
+      const d = await api('/api/performance');
+      if (!d || d.loading) { setTimeout(poll, 2000); return; }
+      _anaData = d; _anaFetchedAt = new Date(); renderAnaTab(_anaTab);
+    };
+    poll();
+  });
 }
 
 function switchAnaTab(name) {
@@ -1860,13 +2005,14 @@ function switchAnaTab(name) {
 function renderAnaTab(activeTab) {
   const data = _anaData;
   const container = document.getElementById('ana-content');
+  try {
 
   const ytVideos = data.youtube?.flatMap(w => w.videos || []) || [];
   const fbVideos = data.facebook?.flatMap(w => w.videos || []) || [];
-  const igPosts  = data.instagram?.flatMap(w => w.posts  || []) || [];
+  const dmVideos = data.dailymotion?.flatMap(w => w.videos || []) || [];
 
-  if (!ytVideos.length && !fbVideos.length && !igPosts.length) {
-    container.innerHTML = '<div class="live-empty">No data yet — upload some videos first.</div>';
+  if (!ytVideos.length && !fbVideos.length && !dmVideos.length) {
+    container.innerHTML = '<div class="live-empty">No analytics data yet — check the Logs tab for fetch status.</div>';
     return;
   }
 
@@ -1878,38 +2024,28 @@ function renderAnaTab(activeTab) {
   const fbViews = data.facebook?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
   const fbLikes = data.facebook?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
   const fbEng   = fbViews>0 ? ((fbLikes)/fbViews*100).toFixed(2)+'%' : '—';
-  const igPlays = data.instagram?.reduce((s,w)=>s+(w.totalPlays||0),0)||0;
-  const igLikes = data.instagram?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
-  const igComs  = data.instagram?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
-  const igEng   = igPlays>0 ? ((igLikes+igComs)/igPlays*100).toFixed(2)+'%' : '—';
+  const dmViews  = data.dailymotion?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
+  const dmLikes  = data.dailymotion?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
+  const dmEng    = dmViews>0 ? ((dmLikes)/dmViews*100).toFixed(2)+'%' : '—';
 
-  // ── Inner tab bar ────────────────────────────────────────────────────
-  const tabs = [
-    ytVideos.length ? {id:'yt', icon: FAVICON+'youtube.com',   label:'YouTube',   n:ytVideos.length} : null,
-    fbVideos.length ? {id:'fb', icon: FAVICON+'facebook.com',  label:'Facebook',  n:fbVideos.length} : null,
-    igPosts.length  ? {id:'ig', icon: FAVICON+'instagram.com', label:'Instagram', n:igPosts.length}  : null,
-  ].filter(Boolean);
-  if (!tabs.find(t=>t.id===activeTab)) activeTab = tabs[0]?.id || 'yt';
-
-  const tabBar = tabs.map(t =>
-    `<div class="ana-inner-tab${t.id===activeTab?' active':''}" data-at="${t.id}" onclick="switchAnaTab('${t.id}')">
-      <img src="${t.icon}" width="13" height="13" style="border-radius:3px;vertical-align:middle"> ${t.label}
-      <span style="font-size:.6rem;color:#444;margin-left:3px">${t.n}</span>
-    </div>`
-  ).join('');
+  // Ensure activeTab is valid
+  const validTabs = [ytVideos.length?'yt':null, fbVideos.length?'fb':null, dmVideos.length?'dm':null].filter(Boolean);
+  if (!validTabs.includes(activeTab)) activeTab = validTabs[0] || 'yt';
 
   // ── Platform panels ──────────────────────────────────────────────────
   function platPanel(id, videos, metricField, color1, color2, hasTagData, hasCat) {
+    const hasSrc = videos.some(v => v.source);
     const cards = [
-      anaHourChart(videos,'at',metricField,'⏰ Best Hour to Post',color1,'avg '+metricField+' by upload hour (local time)'),
-      anaDowChart(videos,'at',metricField,'📅 Best Day to Post',color2,'avg '+metricField+' by weekday'),
-      anaWeeklyTrend(videos,'at',metricField,'📈 Weekly Trend',color1,'avg '+metricField+' per calendar week — momentum'),
-      anaVelocity(videos,metricField,'⚡ View Velocity',color1,metricField+'/day since upload — age-normalised'),
-      anaEngRate(videos,metricField,'🎯 Engagement Leaders',color1,'(likes+comments)÷'+metricField+' — audience pull'),
-      hasCat   ? anaCategory(ytVideos,'🎭 Genre Breakdown',color1)   : '',
-      hasTagData ? anaTagPerf(videos,'🏷️ Tag Performance',color1)    : '',
-      hasTagData ? anaTitleWords(videos,metricField,'📝 Title Keywords',color1) : '',
-      anaTitleLength(videos,metricField,'📏 Title Length vs '+metricField,color1),
+      anaHourChart(videos,'at',metricField,'Best Hour to Post',color1,'avg '+metricField+' by upload hour (local time)'),
+      anaDowChart(videos,'at',metricField,'Best Day to Post',color2,'avg '+metricField+' by weekday'),
+      anaWeeklyTrend(videos,'at',metricField,'Weekly Trend',color1,'avg '+metricField+' per calendar week \u2014 momentum'),
+      anaVelocity(videos,metricField,'View Velocity',color1,metricField+'/day since upload \u2014 age-normalised'),
+      anaEngRate(videos,metricField,'Engagement Leaders',color1,'(likes+comments)\u00f7'+metricField+' \u2014 audience pull'),
+      hasSrc ? anaSourcePerf(videos,metricField,'Content Source Performance',color1,'which download platform brings the best-performing videos') : '',
+      hasCat   ? anaCategory(ytVideos,'Genre Breakdown',color1)   : '',
+      hasTagData ? anaTagPerf(videos,'Tag Performance',color1)    : '',
+      hasTagData ? anaTitleWords(videos,metricField,'Title Keywords',color1) : '',
+      anaTitleLength(videos,metricField,'Title Length vs '+metricField,color1),
     ].filter(Boolean).join('');
     return `<div class="ana-inner-panel" data-ap="${id}" style="display:${id===activeTab?'':'none'}">
       <div class="ana-grid">${cards}</div>
@@ -1917,38 +2053,44 @@ function renderAnaTab(activeTab) {
   }
 
   const panels = [
-    ytVideos.length ? platPanel('yt', ytVideos, 'views', '#ff0000', '#ff7043', ytVideos.some(v=>(v.tags?.length||0)+(v.hashtags?.length||0)>0), ytVideos.some(v=>v.categoryId)) : '',
+    ytVideos.length ? platPanel('yt', ytVideos, 'views', '#ff6d00', '#ffa040', ytVideos.some(v=>(v.tags?.length||0)+(v.hashtags?.length||0)>0), ytVideos.some(v=>v.categoryId)) : '',
     fbVideos.length ? platPanel('fb', fbVideos, 'views', '#1877f2', '#1565c0', false, false) : '',
-    igPosts.length  ? platPanel('ig', igPosts,  'plays', '#e1306c', '#c2185b', false, false) : '',
+    dmVideos.length ? platPanel('dm', dmVideos, 'views', '#0066dc', '#0050a0', false, false) : '',
   ].join('');
 
-  // ── Overview strip ───────────────────────────────────────────────────
+  // ── Clickable overview cards (clicking selects that platform) ─────────
+  const fetchedStr = _anaFetchedAt
+    ? _anaFetchedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
+    : '';
   const overview = `<div class="ana-overview">
-    ${ytVideos.length ? anaOverview('youtube.com','YouTube','#ff0000',fmtNum(ytViews),'views',ytEng,'eng.rate',fmtNum(ytLikes),'likes') : ''}
-    ${fbVideos.length ? anaOverview('facebook.com','Facebook','#1877f2',fmtNum(fbViews),'views',fbEng,'eng.rate',fmtNum(fbLikes),'likes') : ''}
-    ${igPosts.length  ? anaOverview('instagram.com','Instagram','#e1306c',fmtNum(igPlays),'plays',igEng,'eng.rate',fmtNum(igLikes),'likes') : ''}
+    ${ytVideos.length ? anaOverview('yt','youtube.com','YouTube','#ff6d00',fmtNum(ytViews),'views',ytEng,'eng.rate',fmtNum(ytLikes),'likes',activeTab) : ''}
+    ${fbVideos.length ? anaOverview('fb','facebook.com','Facebook','#1877f2',fmtNum(fbViews),'views',fbEng,'eng.rate',fmtNum(fbLikes),'likes',activeTab) : ''}
+    ${dmVideos.length ? anaOverview('dm','dailymotion.com','Dailymotion','#0066dc',fmtNum(dmViews),'views',dmEng,'eng.rate',fmtNum(dmLikes),'likes',activeTab) : ''}
+    <div class="ana-overview-card ana-refresh-card" onclick="refreshAnalytics()" title="Refresh analytics">
+      <div style="font-size:1.4rem;margin-bottom:4px">\ud83d\udd04</div>
+      <div style="font-size:0.68rem;color:#555">${fetchedStr ? 'Updated '+fetchedStr : 'Refresh'}</div>
+    </div>
   </div>`;
 
-  const fetchedStr = _anaFetchedAt
-    ? 'fetched ' + _anaFetchedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
-    : '';
-  container.innerHTML = `<div class="ana-refresh-bar">
-      <button class="ana-refresh-btn" onclick="refreshAnalytics()">🔄 Refresh</button>
-      <span class="ana-fetched-at">${fetchedStr}</span>
-    </div>`
-    + overview
-    + `<div class="ana-inner-tab-bar">${tabBar}</div>`
-    + panels;
+  container.innerHTML = overview + panels;
+
+  } catch(err) {
+    container.innerHTML = '<div class="live-empty" style="color:#ef5350">Render error: ' + err.message + '</div>';
+  }
 }
 
-function anaOverview(domain, name, color, v1, l1, v2, l2, v3, l3) {
-  return `<div class="ana-overview-card" style="border-top:3px solid ${color}">
+function anaOverview(id, domain, name, color, v1, l1, v2, l2, v3, l3, activeTab) {
+  const isActive = id === activeTab;
+  return `<div class="ana-overview-card${isActive?' ana-ov-active':''}"
+      style="border-top:3px solid ${color};cursor:pointer"
+      onclick="switchAnaTab('${id}')">
     <div class="ana-ov-name"><img src="${FAVICON}${domain}" width="13" height="13" style="border-radius:3px"> ${name}</div>
     <div class="ana-ov-stats">
       <div class="ana-ov-stat"><b style="color:${color}">${v1}</b><span>${l1}</span></div>
       <div class="ana-ov-stat"><b>${v2}</b><span>${l2}</span></div>
       <div class="ana-ov-stat"><b>${v3}</b><span>${l3}</span></div>
     </div>
+    ${isActive ? `<div style="font-size:.6rem;color:${color};margin-top:6px;font-weight:700">▼ showing details</div>` : ''}
   </div>`;
 }
 
@@ -2257,7 +2399,42 @@ function anaTitleLength(videos, metricField, title, color) {
     <div class="ana-card-title">${title}</div>
     <div class="ana-card-sub">avg ${metricField} grouped by title character length</div>
     <div style="display:flex;align-items:flex-end;gap:3px;margin:10px 0 4px">${bars}</div>
-    <div class="ana-insight">Sweet spot → <b style="color:${color}">${buckets[best]?.label} chars</b> (${fmtNum(buckets[best]?.avg)} avg)</div>
+    <div class="ana-insight">Sweet spot \u2192 <b style="color:${color}">${buckets[best]?.label} chars</b> (${fmtNum(buckets[best]?.avg)} avg)</div>
+  </div>`;
+}
+
+function anaSourcePerf(videos, metricField, title, color, subtitle) {
+  const SRC_COLORS = {reddit:'#ff6314',bluesky:'#0085ff',dailymotion:'#0066dc',twitch:'#9146ff'};
+  const SRC_LABELS = {reddit:'Reddit',bluesky:'Bluesky',dailymotion:'Dailymotion',twitch:'Twitch'};
+  const srcs = ['reddit','bluesky','dailymotion','twitch'];
+  const buckets = srcs.map(src => {
+    const grp = videos.filter(v => v.source === src);
+    if (!grp.length) return null;
+    const avg  = Math.round(grp.reduce((s,v) => s+(v[metricField]||0), 0) / grp.length);
+    const best = grp.reduce((b,v) => (v[metricField]||0) > (b[metricField]||0) ? v : b, grp[0]);
+    return {src, label: SRC_LABELS[src], color: SRC_COLORS[src], avg, count: grp.length, best};
+  }).filter(Boolean);
+  if (buckets.length < 2) return '';
+  const maxAvg = Math.max(1, ...buckets.map(b => b.avg));
+  const winner = buckets.reduce((a,b) => b.avg > a.avg ? b : a, buckets[0]);
+  const rows = buckets.map(b => {
+    const pct = Math.round(b.avg / maxAvg * 100);
+    return `<div style="margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
+        <span style="font-size:.72rem;color:${b.color};font-weight:700">${b.label}</span>
+        <span style="font-size:.68rem;color:#888">${fmtNum(b.avg)} avg ${metricField} &middot; ${b.count} video${b.count>1?'s':''}</span>
+      </div>
+      <div style="background:#12122a;border-radius:4px;height:8px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:${b.color};border-radius:4px;transition:width .5s"></div>
+      </div>
+      ${b.best?.title ? `<div style="font-size:.6rem;color:#555;margin-top:3px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${b.best.title}">Best: ${b.best.title.substring(0,60)}</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="ana-card">
+    <div class="ana-card-title">${title}</div>
+    <div class="ana-card-sub">${subtitle}</div>
+    <div style="margin-top:12px">${rows}</div>
+    <div class="ana-insight">Best source: <b style="color:${winner.color}">${winner.label}</b> (${fmtNum(winner.avg)} avg ${metricField})</div>
   </div>`;
 }
 
@@ -2297,7 +2474,7 @@ async function loadPerformance() {
             <div class="live-eng">👍&nbsp;<b>${fmtNum(v.likes)}</b></div>
             <div class="live-eng">💬&nbsp;<b>${fmtNum(v.comments)}</b></div>
           </div>
-          <div class="live-eng-bar-track"><div class="live-eng-bar-fill" style="width:${vPct}%;background:#ff0000"></div></div>
+          <div class="live-eng-bar-track"><div class="live-eng-bar-fill" style="width:${vPct}%;background:#ff6d00"></div></div>
           <div style="font-size:.6rem;color:#444">${fmt(v.at)}</div>
         </div>`;
       }).join('');
@@ -2317,9 +2494,9 @@ async function loadPerformance() {
         <div class="live-plat-icon"><img src="${FAVICON}youtube.com" width="18" height="18" style="border-radius:4px"></div>
         <div class="live-plat-name">YouTube</div>
         <div class="live-plat-totals">
-          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totViews)}</b><span>views</span></div>
-          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totLikes)}</b><span>likes</span></div>
-          <div class="live-stat"><b style="color:#ff0000">${fmtNum(totComs)}</b><span>comments</span></div>
+          <div class="live-stat"><b style="color:#ff6d00">${fmtNum(totViews)}</b><span>views</span></div>
+          <div class="live-stat"><b style="color:#ff6d00">${fmtNum(totLikes)}</b><span>likes</span></div>
+          <div class="live-stat"><b style="color:#ff6d00">${fmtNum(totComs)}</b><span>comments</span></div>
         </div>
       </div>
       ${workerBlocks}
