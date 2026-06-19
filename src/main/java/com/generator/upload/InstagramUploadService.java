@@ -160,7 +160,19 @@ public class InstagramUploadService {
                 mediaId = json.get("id").asText();
             }
 
+            // Fetch the real permalink (numeric media ID is not a valid web URL)
             String postUrl = "https://www.instagram.com/p/" + mediaId;
+            try {
+                Request permalinkReq = new Request.Builder()
+                    .url(GRAPH_URL + "/" + mediaId + "?fields=permalink&access_token=" + accessToken)
+                    .get().build();
+                try (Response r = client.newCall(permalinkReq).execute()) {
+                    JsonNode json = mapper.readTree(r.body().string());
+                    String permalink = json.path("permalink").asText("");
+                    if (!permalink.isEmpty()) postUrl = permalink;
+                }
+            } catch (Exception ignored) {}
+
             System.out.println("[Instagram] " + (isReel ? "Reel" : "Video post") + " uploaded! " + postUrl);
             return postUrl;
 

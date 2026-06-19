@@ -5,6 +5,14 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-19 (38)
+
+### Feature — Platform Stats tab in dashboard
+
+New 📊 Platforms tab showing per-platform stats across all workers. Each platform card shows: all-time / today upload counts, per-worker contribution bars (colour-coded), 7-day sparkbar (today highlighted in red), failure count and success rate. Data from `/api/platform-stats` endpoint which aggregates across all worker upload logs.
+
+---
+
 ## 2026-06-18 (37)
 
 ### Config — Instagram disabled for all workers

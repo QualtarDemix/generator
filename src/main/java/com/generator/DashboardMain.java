@@ -69,6 +69,7 @@ public class DashboardMain {
         server.createContext("/api/history",       ex -> serveJson(ex, historyJson()));
         server.createContext("/api/downloads",     ex -> serveJson(ex, downloadsJson()));
         server.createContext("/api/failures",      ex -> serveJson(ex, failuresJson()));
+        server.createContext("/api/platform-stats",ex -> serveJson(ex, platformStatsJson()));
         server.createContext("/api/log",           ex -> serveJson(ex, logLines(ex)));
 
         // Per-worker controls: /api/worker/{id}/run|force|stop
@@ -615,6 +616,84 @@ public class DashboardMain {
         } catch (Exception e) { return "[]"; }
     }
 
+    // ── /api/platform-stats ───────────────────────────────────────────────
+
+    private static String platformStatsJson() {
+        try {
+            String today = LocalDate.now().toString();
+            ObjectNode result = mapper.createObjectNode();
+
+            for (String plat : AppConfig.PLATFORM_LIMITS.keySet()) {
+                ObjectNode platNode = mapper.createObjectNode();
+                int totalAll = 0, totalToday = 0, totalFailed = 0;
+                ArrayNode workersArr = mapper.createArrayNode();
+
+                for (AccountWorker w : workers) {
+                    Path logPath = Path.of("./media/upload_log_" + w.workerId() + ".json");
+                    int wTotal = 0, wToday = 0, wFailed = 0;
+                    String lastUpload = "";
+                    int[] last7 = new int[7];
+
+                    if (Files.exists(logPath)) {
+                        JsonNode log = mapper.readTree(logPath.toFile());
+
+                        // All-time count from uploads
+                        for (JsonNode fileUploads : log.path("uploads")) {
+                            for (JsonNode item : fileUploads) {
+                                if (plat.equals(item.path("platform").asText(""))) {
+                                    wTotal++;
+                                    String at = item.path("uploadedAt").asText("");
+                                    if (!at.isEmpty() && at.compareTo(lastUpload) > 0) lastUpload = at;
+                                    try {
+                                        String d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                                        if (today.equals(d)) wToday++;
+                                    } catch (Exception ignored) {}
+                                }
+                            }
+                        }
+
+                        // Failures
+                        for (JsonNode failList : log.path("failures")) {
+                            for (JsonNode item : failList) {
+                                if (plat.equals(item.path("platform").asText(""))) wFailed++;
+                            }
+                        }
+
+                        // Last 7 days from daily counters
+                        for (int i = 0; i < 7; i++) {
+                            String d = LocalDate.now().minusDays(6 - i).toString();
+                            last7[i] = log.path("daily").path(d).path(plat).asInt(0);
+                        }
+                    }
+
+                    ArrayNode last7Node = mapper.createArrayNode();
+                    for (int v : last7) last7Node.add(v);
+
+                    ObjectNode wn = mapper.createObjectNode();
+                    wn.put("id",         w.workerId());
+                    wn.put("name",       w.workerName());
+                    wn.put("total",      wTotal);
+                    wn.put("today",      wToday);
+                    wn.put("failed",     wFailed);
+                    wn.put("lastUpload", lastUpload);
+                    wn.set("last7",      last7Node);
+                    workersArr.add(wn);
+
+                    totalAll   += wTotal;
+                    totalToday += wToday;
+                    totalFailed += wFailed;
+                }
+
+                platNode.put("totalAll",   totalAll);
+                platNode.put("totalToday", totalToday);
+                platNode.put("totalFailed",totalFailed);
+                platNode.set("workers",    workersArr);
+                result.set(plat, platNode);
+            }
+            return mapper.writeValueAsString(result);
+        } catch (Exception e) { return "{}"; }
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────
 
     private static List<Path> allLogs() {
@@ -791,6 +870,37 @@ tr:hover td { background: #111122; }
 .pstat b { display: block; font-size: 1.4rem; color: #e94560; }
 .pstat s { font-size: 0.72rem; color: #555; font-style: normal; text-decoration: none; }
 
+/* ── Platform Stats tab ──────────────────────────────────────────────── */
+.plat-stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.ps-card { background: #141428; border-radius: 14px; padding: 18px; border: 1px solid #1e1e3a;
+           display: flex; flex-direction: column; gap: 12px; }
+.ps-header { display: flex; align-items: center; gap: 10px; }
+.ps-icon { width: 36px; height: 36px; border-radius: 10px; background: #1e1e40;
+           display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.ps-title { font-size: 0.95rem; font-weight: 700; }
+.ps-totals { display: flex; gap: 10px; margin-left: auto; }
+.ps-big { font-size: 1.3rem; font-weight: 800; color: #e94560; line-height: 1; }
+.ps-sub { font-size: 0.62rem; color: #555; margin-top: 2px; text-align: center; }
+.ps-num { display: flex; flex-direction: column; align-items: center; }
+
+.ps-worker-row { display: flex; flex-direction: column; gap: 5px; }
+.ps-wrow { display: flex; align-items: center; gap: 8px; }
+.ps-wdot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.ps-wname { font-size: 0.72rem; color: #666; width: 100px; flex-shrink: 0; }
+.ps-wbar-track { flex: 1; height: 5px; background: #1e1e40; border-radius: 3px; overflow: hidden; }
+.ps-wbar-fill  { height: 100%; border-radius: 3px; }
+.ps-wcount { font-size: 0.7rem; color: #aaa; width: 20px; text-align: right; flex-shrink: 0; }
+
+.ps-history { display: flex; gap: 3px; align-items: flex-end; height: 28px; }
+.ps-day { flex: 1; border-radius: 2px 2px 0 0; min-height: 2px; transition: opacity .2s; }
+.ps-day:hover { opacity: .7; }
+.ps-history-label { display: flex; justify-content: space-between;
+                    font-size: 0.58rem; color: #333; margin-top: 2px; }
+.ps-fail-badge { font-size: 0.65rem; color: #ef5350; background: #2a0a0a;
+                 padding: 2px 7px; border-radius: 8px; }
+.ps-today-badge { font-size: 0.65rem; color: #4caf50; background: #0a2a0a;
+                  padding: 2px 7px; border-radius: 8px; }
+
 /* ── Shared log section ──────────────────────────────────────────────── */
 .log-section { margin-top: 16px; background: #0a0a18; border-radius: 10px;
                border: 1px solid #1a1a30; overflow: hidden; }
@@ -834,6 +944,7 @@ tr:hover td { background: #111122; }
   <div class="tab"        data-tab="downloads" onclick="switchTab('downloads')">📦 Pool</div>
   <div class="tab"        data-tab="history"   onclick="switchTab('history')">📜 History</div>
   <div class="tab"        data-tab="failures"  onclick="switchTab('failures')">⚠️ Failures</div>
+  <div class="tab"        data-tab="platforms" onclick="switchTab('platforms')">📊 Platforms</div>
 </div>
 
 <div class="content">
@@ -878,6 +989,11 @@ tr:hover td { background: #111122; }
     <tbody id="hist-body"></tbody></table>
   </div>
 
+  <!-- Platform Stats tab -->
+  <div class="panel" id="tab-platforms">
+    <div class="plat-stats-grid" id="plat-stats-grid"></div>
+  </div>
+
   <!-- Failures tab -->
   <div class="panel" id="tab-failures">
     <table><thead><tr><th>File</th><th>Platform</th><th>Title</th><th>Error</th><th>Failed at</th></tr></thead>
@@ -916,6 +1032,7 @@ function switchTab(name) {
   if (name === 'downloads') loadPool();
   if (name === 'history')   loadHistory();
   if (name === 'failures')  loadFailures();
+  if (name === 'platforms') loadPlatformStats();
 }
 
 async function api(path) {
@@ -1305,6 +1422,85 @@ function srcIcon(s) {
   const domains = {reddit:'reddit.com', twitch:'twitch.tv', dailymotion:'dailymotion.com', bluesky:'bsky.app'};
   const d = domains[s];
   return d ? `<img src="${FAVICON}${d}" width="14" height="14" style="border-radius:3px;vertical-align:middle">` : '📁';
+}
+
+// ── Platform Stats ────────────────────────────────────────────────────
+const WORKER_COLORS = ['#e94560','#2196f3','#ff9800','#9c27b0','#4caf50','#00bcd4'];
+const DAYS_SHORT = ['7d','6d','5d','4d','3d','2d','1d'];
+
+async function loadPlatformStats() {
+  const data = await api('/api/platform-stats');
+  if (!data) return;
+  const grid = document.getElementById('plat-stats-grid');
+
+  grid.innerHTML = Object.entries(data).map(([plat, ps]) => {
+    const cfg = PLAT[plat];
+    if (!ps.totalAll && !ps.totalToday) return ''; // skip empty platforms
+
+    const workers = ps.workers || [];
+    const maxTotal = Math.max(1, ...workers.map(w => w.total));
+    const maxDay   = Math.max(1, ...workers.flatMap(w => w.last7));
+
+    // Worker contribution bars
+    const workerBars = workers.map((w, i) => {
+      const pct = Math.round(w.total / maxTotal * 100);
+      const col = WORKER_COLORS[i % WORKER_COLORS.length];
+      const lastAgo = w.lastUpload ? relTimeAgo(w.lastUpload) : '—';
+      return `<div class="ps-wrow">
+        <div class="ps-wdot" style="background:${col}"></div>
+        <div class="ps-wname">${esc(w.name)}</div>
+        <div class="ps-wbar-track">
+          <div class="ps-wbar-fill" style="width:${pct}%;background:${col}"></div>
+        </div>
+        <div class="ps-wcount">${w.total}</div>
+        ${w.today > 0 ? `<span class="ps-today-badge">+${w.today}</span>` : ''}
+      </div>`;
+    }).join('');
+
+    // 7-day sparkbar
+    const allDayTotals = Array(7).fill(0);
+    workers.forEach(w => { w.last7.forEach((v, i) => { allDayTotals[i] += v; }); });
+    const maxBar = Math.max(1, ...allDayTotals);
+    const sparkBars = allDayTotals.map((v, i) => {
+      const h = Math.max(2, Math.round(v / maxBar * 28));
+      const isToday = i === 6;
+      const col = isToday ? '#e94560' : '#2a2a5a';
+      return `<div class="ps-day" style="height:${h}px;background:${col}" title="${DAYS_SHORT[i]}: ${v}"></div>`;
+    }).join('');
+
+    const successRate = ps.totalAll > 0
+      ? Math.round((ps.totalAll / (ps.totalAll + ps.totalFailed)) * 100)
+      : 100;
+
+    return `<div class="ps-card">
+      <div class="ps-header">
+        <div class="ps-icon"><img src="${cfg ? cfg[0] : ''}" width="20" height="20" style="border-radius:5px"></div>
+        <div class="ps-title">${cfg ? cfg[2] : plat}</div>
+        <div class="ps-totals">
+          <div class="ps-num"><span class="ps-big">${ps.totalAll}</span><span class="ps-sub">all‑time</span></div>
+          <div class="ps-num"><span class="ps-big" style="color:#4caf50">${ps.totalToday}</span><span class="ps-sub">today</span></div>
+        </div>
+      </div>
+      <div class="ps-worker-row">${workerBars}</div>
+      <div>
+        <div class="ps-history">${sparkBars}</div>
+        <div class="ps-history-label"><span>7 days ago</span><span>today</span></div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        ${ps.totalFailed > 0 ? `<span class="ps-fail-badge">✗ ${ps.totalFailed} failed</span>` : ''}
+        <span style="font-size:.65rem;color:#444;margin-left:auto">✓ ${successRate}% success rate</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function relTimeAgo(iso) {
+  if (!iso) return '—';
+  const diff = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (diff < 1)  return 'just now';
+  if (diff < 60) return diff + 'm ago';
+  if (diff < 1440) return Math.floor(diff/60) + 'h ago';
+  return Math.floor(diff/1440) + 'd ago';
 }
 
 // ── Refresh loop ──────────────────────────────────────────────────────
