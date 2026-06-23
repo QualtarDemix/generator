@@ -5,6 +5,14 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-23 (66)
+
+### Fix — Truncate titles to 100 chars to prevent Facebook/YouTube/Dailymotion rejections
+
+`MetadataHumanizerService.java`: raw source titles now capped at 100 chars (YouTube's strictest limit). Removes the "Length of param title must be less than or equal to 255" Facebook errors and equivalent YouTube 400s caused by removing Groq truncation.
+
+---
+
 ## 2026-06-19 (65)
 
 ### Config — worker3 Facebook wired up (Percolatores page)

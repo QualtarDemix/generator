@@ -17,7 +17,9 @@ public class MetadataHumanizerService {
      */
     public HumanizedMeta humanize(String originalTitle, String originalDesc,
                                    List<String> originalTags, String trendingHashtags) {
-        String title = (originalTitle != null && !originalTitle.isBlank()) ? originalTitle : "video";
+        String rawTitle = (originalTitle != null && !originalTitle.isBlank()) ? originalTitle : "video";
+        // YouTube limit = 100 chars, Facebook/Dailymotion = 255. Truncate to 100 to be safe across all platforms.
+        String title = rawTitle.length() > 100 ? rawTitle.substring(0, 97) + "..." : rawTitle;
 
         String description = (originalDesc != null && !originalDesc.isBlank()) ? originalDesc : title;
 
