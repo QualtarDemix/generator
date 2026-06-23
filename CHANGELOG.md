@@ -5,6 +5,55 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-23 (72)
+
+### Strategy — Go all in on Haryanvi/Bhojpuri dance for Indian male 18-30
+
+`RedditApiService.java`: Replaced all generic subreddits with BollywoodHot, IndianActresses, BollywoodMastizaade, HaryanviSong, BhojpuriSong, dankinindia, india.
+`TwitterApiService.java`: Dropped cricket (copyright risk) and generic queries. Now 100% Haryanvi/Bhojpuri dance, Bollywood tease, item songs — the single genre with highest sub conversion for target demographic.
+
+---
+
+## 2026-06-23 (71)
+
+### Fix — worker2 Instagram corrected to ninjlazy
+
+`workers.json`: worker2 instagram userId updated from `17841412838320363` (lazyninja111) to `17841417712344639` (ninjlazy) after relinking the Lazy Ninja Facebook page to the correct Instagram account.
+
+---
+
+## 2026-06-23 (70)
+
+### Config — worker3 Instagram corrected (Business Account ID via Percolatores page)
+
+`workers.json`: worker3 instagram userId updated to `17841423624693477` (Instagram Business Account linked to Percolatores page) with Facebook Graph API token from Contributor app.
+
+---
+
+## 2026-06-23 (69)
+
+### Config — worker3 Instagram wired up (percolator125)
+
+`workers.json`: worker3 instagram userId `27217541047930030` and access token added for @percolator125.
+
+---
+
+## 2026-06-23 (68)
+
+### Fix — Stop button now exits during pre-upload delay immediately
+
+`AccountWorker.java`: pre-upload delay sleep broken into 1-second chunks with stopRequested check each second. Worker now stops as soon as the delay tick fires after stop is pressed, rather than waiting up to 120s. Current upload still completes before stopping.
+
+---
+
+## 2026-06-23 (67)
+
+### Config — worker3 Facebook token replaced with permanent page token
+
+`workers.json`: Percolatores page token exchanged for permanent (never-expires) page token via long-lived user token flow using Percolator app (ID 1487310869256305).
+
+---
+
 ## 2026-06-23 (66)
 
 ### Fix — Truncate titles to 100 chars to prevent Facebook/YouTube/Dailymotion rejections

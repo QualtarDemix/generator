@@ -15,8 +15,8 @@ import java.util.*;
  * Discovers trending video tweets using Twitter's web-client guest-token API.
  * No developer account required — uses the same bearer token as twitter.com itself.
  *
- * Targets Indian male 18-30 audience: cricket, Bollywood, gaming (BGMI), desi comedy,
- * football, MMA, and global viral content they follow.
+ * Targets Indian male 18-30 audience: Haryanvi/Bhojpuri dance, Bollywood tease, item songs.
+ * All in on the one genre that drives fastest subscriptions for this demographic.
  *
  * Gracefully degrades: if Twitter blocks the guest token, returns empty list so
  * the pipeline continues with other sources unaffected.
@@ -27,28 +27,25 @@ public class TwitterApiService {
     private static final String BEARER =
         com.generator.config.Secrets.get("TWITTER_BEARER");
 
-    // Search queries targeting Indian male 18-30 — top 4 categories that drive subscriptions:
-    // 1. Haryanvi/Bhojpuri dance  2. Cricket  3. Comedy/roast-bait  4. Hot Bollywood
+    // All in on Haryanvi/Bhojpuri dance + Bollywood tease — the one genre that drives
+    // Indian male 18-30 subscriptions faster than anything else.
     private static final List<String> QUERIES = List.of(
-        // #1 — Haryanvi / Bhojpuri dance (biggest private viewership, high subscribe rate)
+        // Haryanvi — bullseye
         "#HaryanviSong filter:native_video",
-        "#BhojpuriSong filter:native_video",
+        "#HaryanviDance filter:native_video",
         "#SapnaChoudhary filter:native_video",
         "#PranjalDahiya filter:native_video",
-        "#HaryanviDance filter:native_video",
-        // #2 — Cricket moments (fastest subscribe trigger in India)
-        "#IPL filter:native_video",
-        "#IndVsPak filter:native_video",
-        "#ViratKohli filter:native_video",
-        "#cricket filter:native_video",
-        // #3 — Comedy / roast-bait (CarryMinati audience — shares with friends = subscriptions)
-        "#funny filter:native_video lang:hi",
-        "#desi filter:native_video",
-        "#IndianMemes filter:native_video",
-        // #4 — Hot Bollywood / celebrity clips
-        "#Bollywood filter:native_video",
+        "#HaryanviStatus filter:native_video",
+        // Bhojpuri — UP/Bihar belt, equally massive
+        "#BhojpuriSong filter:native_video",
+        "#BhojpuriDance filter:native_video",
+        "#Bhojpuri filter:native_video",
+        // Bollywood tease / item songs — high rewatch = high sub conversion
+        "#ItemSong filter:native_video",
         "#BollywoodDance filter:native_video",
-        "#ItemSong filter:native_video"
+        "#DesiDance filter:native_video",
+        "#IndianDance filter:native_video",
+        "#DesiGirl filter:native_video"
     );
 
     private final OkHttpClient client;

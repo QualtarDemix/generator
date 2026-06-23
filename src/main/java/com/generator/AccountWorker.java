@@ -244,8 +244,12 @@ public class AccountWorker implements Runnable {
                 int delaySec = (delayMinMs + rnd.nextInt(Math.max(1, delayMaxMs - delayMinMs))) / 1000;
                 if (delaySec > 0) {
                     System.out.printf("[%s][%s] waiting %ds...%n", config.id(), platform, delaySec);
-                    Thread.sleep((long) delaySec * 1000);
+                    for (int s = 0; s < delaySec; s++) {
+                        if (stopRequested.get()) break;
+                        Thread.sleep(1000);
+                    }
                 }
+                if (stopRequested.get()) { pool.release(claimed.filename()); break; }
 
                 try {
                     String url = uploaders.get(platform).upload(
