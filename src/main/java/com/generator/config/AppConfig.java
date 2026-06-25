@@ -12,6 +12,11 @@ public class AppConfig {
     public static final String UPLOAD_LOG       = MEDIA_DIR + "/upload_log.json";
     public static final String TIKTOK_TOKEN     = MEDIA_DIR + "/tiktok_token.json";
     public static final String WORKERS_CONFIG   = "./workers.json";
+    // VideoProcessor: brand assets per worker (optional — processing still runs without them)
+    // Place files here:  assets/{workerId}_watermark.png, assets/{workerId}_sting.mp3
+    // Shared fallbacks:  assets/watermark.png, assets/sting.mp3
+    public static final String ASSETS_DIR       = "./assets";
+    public static final String PROCESSED_DIR    = MEDIA_DIR + "/processed";
 
     // ── Groq (script generation + metadata humanizer) ─────────────────────
     public static final String GROQ_API_KEY  = com.generator.config.Secrets.get("GROQ_API_KEY");

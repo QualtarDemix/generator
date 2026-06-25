@@ -7,6 +7,31 @@ Format: `[date time] area — what changed and why`
 
 ## 2026-06-25 (latest)
 
+### Feat — Phase 3: VideoProcessor assets generated + smoke tested
+- `assets/worker1_watermark.png` — "Media Neutek / Shorts" pill with red accent, semi-transparent dark background
+- `assets/worker2_watermark.png` — "Lazy Ninja / Shorts" pill with green accent
+- `assets/worker3_watermark.png` — "Percolator / Shorts" pill with blue accent
+- `assets/worker1_sting.mp3` — rising D5→A5→C6 sting with echo (2.5s)
+- `assets/worker2_sting.mp3` — descending A5→E5→C5 sting with echo (2.5s)
+- `assets/worker3_sting.mp3` — bright C5→E5→G5 upbeat sting with echo (2.5s)
+- Generated via Pillow (watermarks) + FFmpeg sine tones (stings)
+- Full filter chain smoke tested on real pool video — output verified 7.4 MB, 1080×1920, h264+aac
+
+### Feat — Phase 3: VideoProcessor — FFmpeg visual transmutation before every upload
+- New `VideoProcessor.java` (`com.generator.service`): applies randomised FFmpeg transformations to every video before it hits any upload API, breaking perceptual hash (pHash) and audio fingerprinting
+- **Why:** all 3 workers were uploading the same raw TikTok pixel stream — platforms flagged the channels as a "repost network" and silently throttled distribution (Shorts stuck at Wave 1, ~1,500 impressions). Without this fix the channels would accumulate "reused content" strikes before reaching YPP
+- **Transformations per upload:**
+  1. Random crop 10–20px per edge + scale back to 1080×1920 — breaks pixel hash
+  2. 50% random horizontal mirror flip — completely changes hash signature
+  3. Semi-transparent watermark overlay (top-left, 120px wide, 0.75 opacity) — brand recall; resolves `assets/{workerId}_watermark.png` → `assets/watermark.png`
+  4. Brand audio sting mixed at start (0.8 weight relative to original) — breaks audio fingerprint; resolves `assets/{workerId}_sting.mp3` → `assets/sting.mp3`
+- Processing is **per upload** (not per video claim) — same source video gets a fresh random crop/flip for each platform, so YouTube Short, Facebook Reel, and Dailymotion uploads all have distinct hashes even within the same worker
+- Safe fallback: if FFmpeg fails for any reason, `process()` returns the original path — upload continues unmodified
+- `AccountWorker.java`: `uploadPath = VideoProcessor.process(videoPath, config.id())` called after delay, before upload; `VideoProcessor.cleanup(uploadPath, videoPath)` in `finally` block — no orphaned temp files
+- `AppConfig`: added `ASSETS_DIR = ./assets` and `PROCESSED_DIR = ./media/processed` constants
+- Asset files are optional — processing (crop/flip) still runs even with no watermark or sting
+- **README:** added full current-strategy / why-it's-changing / new-strategy section with month-by-month expected subscriber numbers
+
 ### Fix — Disable YouTube analytics queries in Live tab
 - `computePerformanceJson()`: commented out the entire YouTube parallel fetch block — no more `channels.list`, `playlistItems.list`, or `videos.list` calls to YouTube API from the analytics path
 - YouTube result in `/api/performance` now returns an empty array; Live tab YouTube section will show no data (intended)

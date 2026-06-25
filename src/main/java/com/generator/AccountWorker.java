@@ -278,9 +278,13 @@ public class AccountWorker implements Runnable {
                 }
                 if (stopRequested.get()) { pool.release(claimed.filename()); break; }
 
+                // Break perceptual hash + audio fingerprint before upload.
+                // Each call applies a fresh random crop/flip so the same source video
+                // looks distinct across workers AND across platforms within the same worker.
+                Path uploadPath = com.generator.service.VideoProcessor.process(videoPath, config.id());
                 try {
                     String url = uploaders.get(platform).upload(
-                            videoPath, meta.title(), meta.description(), meta.hashtags());
+                            uploadPath, meta.title(), meta.description(), meta.hashtags());
                     // Log write is separate — a write failure must not undo a successful upload
                     try {
                         tracker.markUploaded(claimed.filename(), claimed.postId(), platform,
@@ -311,6 +315,9 @@ public class AccountWorker implements Runnable {
                                 + " until " + resetAt.atZone(ZoneId.of("UTC"))
                                         .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) + " UTC");
                     }
+                } finally {
+                    // Always delete the processed temp file — never leave orphaned files in media/processed/
+                    com.generator.service.VideoProcessor.cleanup(uploadPath, videoPath);
                 }
             }
 
