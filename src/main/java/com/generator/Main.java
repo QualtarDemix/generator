@@ -2,11 +2,7 @@ package com.generator;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.generator.config.AppConfig;
-import com.generator.download.BlueskyApiService;
-import com.generator.download.DailymotionApiService;
 import com.generator.download.MediaDownloadService;
-import com.generator.download.RedditApiService;
-import com.generator.download.TwitchApiService;
 import com.generator.model.ShortScript;
 import com.generator.model.VideoPost;
 import com.generator.service.*;
@@ -119,97 +115,57 @@ public class Main {
     }
 
     /**
-     * Download viral videos into ./media/viral-reels/ — only what the pool actually needs.
-     *
-     * Logic:
-     *   For each source (bluesky, dailymotion) we check every target platform's remaining daily
-     *   budget vs how many source-videos are already available in the pool for that target.
-     *   We only fetch the shortfall — exactly enough to fill the day's remaining budget.
-     *   Existing files are never re-downloaded (stable filenames preserve upload history).
+     * TikTok-only download pipeline:
+     *  1. Search 4 viral Indian niches (bhojpuri, haryanvi, cricket, viral) — metadata only, no download yet
+     *  2. Skip any video already on disk (by postId)
+     *  3. Pick the top 10 by views across all queries combined
+     *  4. Download those 10
      */
     public static void downloadViral() throws Exception {
         cleanOldVideos();
 
-        OkHttpClient client = new OkHttpClient.Builder()
-                .connectTimeout(java.time.Duration.ofSeconds(30))
-                .readTimeout(java.time.Duration.ofMinutes(2))
-                .build();
         ObjectMapper mapper = new ObjectMapper();
         MediaDownloadService downloader = new MediaDownloadService();
 
-        // Must stay in sync with OrchestratorMain.PLATFORM_LIMITS
-        java.util.Map<String, Integer> dailyLimits = java.util.Map.of(
-            "youtube-short", 3, "youtube-video", 2,
-            "instagram-reel", 3, "facebook-reel", 3, "facebook-video", 2,
-            "dailymotion", 12, "bluesky", 8, "mastodon", 6
-        );
+        // Step 1: fetch metadata for all 4 queries (no download yet)
+        // TikTokApiService searches 4 keywords × 30 each = up to 120 candidates, sorted by views
+        System.out.println("=== Step 1: Fetching TikTok metadata (no download yet) ===");
+        List<VideoPost> allCandidates = new com.generator.download.TikTokApiService(mapper)
+                .getTrendingVideos(java.util.List.of(), 120);
 
-        com.fasterxml.jackson.databind.JsonNode uploadLog = readUploadLog(mapper);
-        String today = java.time.LocalDate.now().toString();
+        System.out.println("Total candidates fetched: " + allCandidates.size());
 
-        // Seed with normalized titles from the full pool (both sources) so we
-        // never download a video whose title is too similar to one already on disk.
-        // Updated as each new video is accepted, to catch duplicates within the same
-        // download run (e.g. the same clip re-posted under a slightly different title).
-        java.util.Set<String> seenTitles = loadExistingNormalizedTitles();
-
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
-            int maxNeeded = 0;
-            String bottleneck = "";
-
-            for (java.util.Map.Entry<String, Integer> e : dailyLimits.entrySet()) {
-                String target = e.getKey();
-                if (target.equals(source)) continue;
-                int remaining = Math.max(0, e.getValue()
-                        - uploadLog.path("daily").path(today).path(target).asInt(0));
-                if (remaining == 0) continue;
-                int available = countAvailable(mapper, source, target);
-                int gap = Math.max(0, remaining - available);
-                if (gap > maxNeeded) { maxNeeded = gap; bottleneck = target + "(" + gap + " short)"; }
-            }
-
-            if (maxNeeded == 0) {
-                System.out.println("[Pool] " + source + " pool sufficient — skipping download.");
-                continue;
-            }
-
-            System.out.println("[Pool] " + source + " needs " + maxNeeded + " more videos — bottleneck: " + bottleneck);
-
-            java.util.Set<String> knownIds = loadKnownPostIds(source);
-
-            List<VideoPost> candidates;
-            if ("bluesky".equals(source)) {
-                candidates = new BlueskyApiService(client, mapper)
-                        .getViralVideos(knownIds.size() + maxNeeded * 3 + 20);
-            } else if ("reddit".equals(source)) {
-                candidates = new RedditApiService(client, mapper)
-                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
-            } else if ("twitch".equals(source)) {
-                candidates = new TwitchApiService(client, mapper)
-                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
-            } else if ("twitter".equals(source)) {
-                candidates = new com.generator.download.TwitterApiService(client, mapper)
-                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
+        // Step 2: skip already-downloaded videos
+        java.util.Set<String> knownIds = loadKnownPostIds("tiktok");
+        List<VideoPost> fresh = new java.util.ArrayList<>();
+        int skipped = 0;
+        for (VideoPost v : allCandidates) {
+            if (knownIds.contains(v.getPostId())) {
+                skipped++;
             } else {
-                candidates = new DailymotionApiService(client, mapper)
-                        .getTrendingVideos(Math.min(100, knownIds.size() + maxNeeded * 3 + 20));
-            }
-
-            List<VideoPost> fresh = new java.util.ArrayList<>();
-            for (VideoPost v : candidates) {
-                if (fresh.size() >= maxNeeded) break;
-                if (knownIds.contains(v.getPostId())) continue;
-                if (isTitleDuplicate(v.getText(), seenTitles)) {
-                    System.out.println("  [dedup] Skipping similar: " + v.getText());
-                    continue;
-                }
                 fresh.add(v);
-                seenTitles.add(normalizeTitle(v.getText())); // block near-dupes in same run
             }
-
-            System.out.println("=== Downloading " + fresh.size() + " new " + source + " video(s) ===");
-            if (!fresh.isEmpty()) downloader.downloadVideos(fresh, source);
         }
+        System.out.println("Already on disk: " + skipped + " | New candidates: " + fresh.size());
+
+        // Step 3: already sorted by views — take top 20 (3 workers × 5 videos + buffer)
+        int maxDownload = 20;
+        List<VideoPost> toDownload = fresh.subList(0, Math.min(fresh.size(), maxDownload));
+
+        System.out.println("\n=== Step 3: Top " + toDownload.size() + " by views (3 workers × 5 videos + buffer) ===");
+        for (int i = 0; i < toDownload.size(); i++) {
+            VideoPost v = toDownload.get(i);
+            String views = v.getViews() >= 1_000_000
+                ? String.format("%.1fM", v.getViews() / 1_000_000.0)
+                : v.getViews() >= 1_000 ? String.format("%.0fK", v.getViews() / 1_000.0)
+                : String.valueOf(v.getViews());
+            System.out.printf("  %2d. [%s views] @%s — %s%n", i + 1, views, v.getAuthorHandle(),
+                v.getText().length() > 60 ? v.getText().substring(0, 60) + "…" : v.getText());
+        }
+
+        // Step 4: download
+        System.out.println("\n=== Step 4: Downloading " + toDownload.size() + " video(s) ===");
+        if (!toDownload.isEmpty()) downloader.downloadVideos(toDownload, "tiktok");
 
         System.out.println("\nDownload complete.");
     }
@@ -275,7 +231,7 @@ public class Main {
     /** Normalized titles of all videos currently in the pool (both sources). */
     private static java.util.Set<String> loadExistingNormalizedTitles() {
         java.util.Set<String> titles = new java.util.HashSet<>();
-        for (String src : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+        for (String src : java.util.List.of("dailymotion", "tiktok", "instagram")) {
             java.nio.file.Path p = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
             if (!java.nio.file.Files.exists(p)) continue;
             try {
@@ -324,7 +280,7 @@ public class Main {
     private static void cleanOldVideos() {
         java.time.Instant cutoff = java.time.Instant.now().minus(2, java.time.temporal.ChronoUnit.DAYS);
         int deleted = 0;
-        for (String source : java.util.List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
+        for (String source : java.util.List.of("dailymotion", "tiktok", "instagram")) {
             java.nio.file.Path dir = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, source);
             if (!java.nio.file.Files.exists(dir)) continue;
             try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {

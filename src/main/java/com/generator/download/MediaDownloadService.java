@@ -53,6 +53,23 @@ public class MediaDownloadService {
                 v.setDownloadedAt(existing != null
                         ? existing.path("downloadedAt").asText(Instant.now().toString())
                         : Instant.now().toString());
+                // Download thumbnail if still missing — fresh CDN URL available from search result
+                String thumbFile = v.getPostId() + "_thumb.jpg";
+                Path thumbPath = dir.resolve(thumbFile);
+                if (thumbPath.toFile().exists()) {
+                    v.setThumbnailUrl(thumbFile); // already on disk
+                } else if (v.getThumbnailUrl() != null && v.getThumbnailUrl().startsWith("http")) {
+                    if (downloadThumbnail(v.getThumbnailUrl(), thumbPath)) {
+                        v.setThumbnailUrl(thumbFile);
+                    } else {
+                        // Fall back to existing metadata value if any
+                        String existingThumb = existing != null ? existing.path("thumbnailUrl").asText("") : "";
+                        v.setThumbnailUrl(existingThumb.isEmpty() ? null : existingThumb);
+                    }
+                } else if (existing != null) {
+                    String existingThumb = existing.path("thumbnailUrl").asText("");
+                    v.setThumbnailUrl(existingThumb.isEmpty() ? null : existingThumb);
+                }
                 continue;
             }
 
@@ -72,10 +89,21 @@ public class MediaDownloadService {
                     String bskyUrl = "https://bsky.app/profile/" + v.getAuthorHandle() + "/post/" + v.getPostId();
                     ok = downloadWithYtDlp(bskyUrl, tmp, null);
                 } else if ("reddit".equals(v.getSource())) {
-                    ok = downloadReddit(v.getVideoUrl(), tmp);
-                } else if ("twitch".equals(v.getSource())) {
-                    ok = downloadWithYtDlp(v.getVideoUrl(), tmp, null);
+                    String redditUrl = v.getVideoUrl();
+                    // v.redd.it needs Chrome cookies to merge DASH audio+video.
+                    // External links (YouTube, Twitter, news) go through generic yt-dlp.
+                    if (redditUrl != null && redditUrl.contains("v.redd.it")
+                            || redditUrl != null && redditUrl.contains("reddit.com")) {
+                        ok = downloadReddit(redditUrl, tmp);
+                    } else {
+                        ok = downloadWithYtDlp(redditUrl, tmp, null);
+                    }
                 } else if ("twitter".equals(v.getSource())) {
+                    ok = downloadWithYtDlp(v.getVideoUrl(), tmp, null);
+                } else if ("tiktok".equals(v.getSource())) {
+                    ok = downloadWithYtDlp(v.getVideoUrl(), tmp, null);
+                } else if ("dailymotion".equals(v.getSource())) {
+                    // DailymotionApiService sets videoUrl = page URL; use yt-dlp to extract stream
                     ok = downloadWithYtDlp(v.getVideoUrl(), tmp, null);
                 } else {
                     ok = downloadWithFfmpeg(v.getPlaylistUrl(), tmp);
@@ -92,6 +120,16 @@ public class MediaDownloadService {
                     }
                     v.setDownloadedFile(filename);
                     v.setDownloadedAt(Instant.now().toString());
+                    // Download thumbnail locally so it doesn't expire (TikTok CDN URLs are signed)
+                    if (v.getThumbnailUrl() != null && v.getThumbnailUrl().startsWith("http")) {
+                        String thumbFile = v.getPostId() + "_thumb.jpg";
+                        Path thumbPath = dir.resolve(thumbFile);
+                        if (downloadThumbnail(v.getThumbnailUrl(), thumbPath)) {
+                            v.setThumbnailUrl(thumbFile); // replace CDN URL with local filename
+                        } else {
+                            v.setThumbnailUrl(null); // clear expired URL
+                        }
+                    }
                     System.out.println("OK");
                 } else {
                     tmp.toFile().delete();
@@ -172,6 +210,7 @@ public class MediaDownloadService {
 
         entry.put("downloadedFile", v.getDownloadedFile());
         entry.put("downloadedAt",   v.getDownloadedAt());
+        if (v.getDiscoveredVia() != null) entry.put("discoveredVia", v.getDiscoveredVia());
         return entry;
     }
 
@@ -197,15 +236,20 @@ public class MediaDownloadService {
             );
             pb.redirectErrorStream(true);
             process = pb.start();
+            java.util.List<String> lines = new java.util.ArrayList<>();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                r.lines().forEach(l -> {});
+                r.lines().forEach(lines::add);
             }
             if (!process.waitFor(DOWNLOAD_TIMEOUT_SECS, java.util.concurrent.TimeUnit.SECONDS)) {
                 System.err.println("TIMEOUT after " + DOWNLOAD_TIMEOUT_SECS + "s");
                 process.destroyForcibly();
                 return false;
             }
-            return process.exitValue() == 0;
+            if (process.exitValue() != 0) {
+                lines.stream().skip(Math.max(0, lines.size() - 5)).forEach(l -> System.err.println("  ffmpeg: " + l));
+                return false;
+            }
+            return true;
         } catch (IOException e) {
             if (e.getMessage() != null && e.getMessage().contains("No such file")) {
                 System.err.println("\nFFmpeg not found: brew install ffmpeg");
@@ -255,21 +299,43 @@ public class MediaDownloadService {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             process = pb.start();
+            java.util.List<String> lines = new java.util.ArrayList<>();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                r.lines().forEach(l -> {});
+                r.lines().forEach(lines::add);
             }
             if (!process.waitFor(DOWNLOAD_TIMEOUT_SECS, java.util.concurrent.TimeUnit.SECONDS)) {
                 System.err.println("TIMEOUT after " + DOWNLOAD_TIMEOUT_SECS + "s");
                 process.destroyForcibly();
                 return false;
             }
-            return process.exitValue() == 0;
+            if (process.exitValue() != 0) {
+                lines.stream().skip(Math.max(0, lines.size() - 8)).forEach(l -> System.err.println("  yt-dlp: " + l));
+                return false;
+            }
+            return true;
         } catch (IOException e) {
             System.err.println("\nError: " + e.getMessage());
             return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (process != null) process.destroyForcibly();
+            return false;
+        }
+    }
+
+    private boolean downloadThumbnail(String url, Path dest) {
+        try {
+            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(15_000);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            conn.setRequestProperty("Referer", "https://www.tiktok.com/");
+            if (conn.getResponseCode() != 200) return false;
+            try (java.io.InputStream in = conn.getInputStream()) {
+                Files.copy(in, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            return dest.toFile().length() > 0;
+        } catch (Exception e) {
             return false;
         }
     }
@@ -294,15 +360,20 @@ public class MediaDownloadService {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             process = pb.start();
+            java.util.List<String> lines = new java.util.ArrayList<>();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                r.lines().forEach(l -> {});
+                r.lines().forEach(lines::add);
             }
             if (!process.waitFor(DOWNLOAD_TIMEOUT_SECS, java.util.concurrent.TimeUnit.SECONDS)) {
                 System.err.println("TIMEOUT after " + DOWNLOAD_TIMEOUT_SECS + "s");
                 process.destroyForcibly();
                 return false;
             }
-            return process.exitValue() == 0;
+            if (process.exitValue() != 0) {
+                lines.stream().skip(Math.max(0, lines.size() - 8)).forEach(l -> System.err.println("  yt-dlp: " + l));
+                return false;
+            }
+            return true;
         } catch (IOException e) {
             if (e.getMessage() != null && e.getMessage().contains("No such file")) {
                 System.err.println("\nyt-dlp not found: brew install yt-dlp");

@@ -17,8 +17,17 @@ public class TwitchApiService {
     private static final String CLIENT_ID     = com.generator.config.Secrets.get("TWITCH_CLIENT_ID");
     private static final String CLIENT_SECRET = com.generator.config.Secrets.get("TWITCH_CLIENT_SECRET");
 
-    private static final int TOP_GAMES      = 20;  // top games — catches BGMI, FreeFire, Valorant when trending
-    private static final int CLIPS_PER_GAME = 15;  // clips per game per request
+    private static final int CLIPS_PER_GAME = 15;
+
+    // Indian mobile games — top titles for the 18-30 male demographic in India.
+    // Looked up by name via /games endpoint; clips from these are on-brand for the audience.
+    private static final List<String> INDIAN_GAMES = List.of(
+        "Battlegrounds Mobile India",
+        "Garena Free Fire",
+        "PUBG Mobile",
+        "Mobile Legends: Bang Bang",
+        "Call of Duty: Mobile"
+    );
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
@@ -44,17 +53,25 @@ public class TwitchApiService {
         }
     }
 
-    /** Returns [{id, name}] for top games right now. */
-    private List<JsonNode> getTopGames(String token) throws Exception {
-        Request req = new Request.Builder()
-            .url(API_BASE + "/games/top?first=" + TOP_GAMES)
-            .header("Client-ID", CLIENT_ID)
-            .header("Authorization", "Bearer " + token)
-            .get().build();
+    /** Looks up game IDs for the target Indian mobile games list. */
+    private List<JsonNode> getIndianGames(String token) throws Exception {
         List<JsonNode> games = new ArrayList<>();
-        try (Response res = client.newCall(req).execute()) {
-            for (JsonNode g : mapper.readTree(res.body().string()).path("data"))
-                games.add(g);
+        for (String name : INDIAN_GAMES) {
+            try {
+                String encoded = java.net.URLEncoder.encode(name, java.nio.charset.StandardCharsets.UTF_8);
+                Request req = new Request.Builder()
+                    .url(API_BASE + "/games?name=" + encoded)
+                    .header("Client-ID", CLIENT_ID)
+                    .header("Authorization", "Bearer " + token)
+                    .get().build();
+                try (Response res = client.newCall(req).execute()) {
+                    JsonNode data = mapper.readTree(res.body().string()).path("data");
+                    if (data.isArray() && !data.isEmpty()) games.add(data.get(0));
+                }
+                Thread.sleep(200);
+            } catch (Exception e) {
+                System.err.println("  [Twitch] game lookup failed (" + name + "): " + e.getMessage());
+            }
         }
         return games;
     }
@@ -104,9 +121,9 @@ public class TwitchApiService {
     }
 
     public List<VideoPost> getTrendingVideos(int limit) throws Exception {
-        System.out.println("Fetching Twitch trending clips...");
+        System.out.println("Fetching Twitch clips for Indian mobile games...");
         String token = getAppToken();
-        List<JsonNode> games = getTopGames(token);
+        List<JsonNode> games = getIndianGames(token);
         List<VideoPost> all  = new ArrayList<>();
 
         for (JsonNode game : games) {
@@ -124,7 +141,7 @@ public class TwitchApiService {
         }
 
         List<VideoPost> result = all.subList(0, Math.min(all.size(), limit));
-        System.out.println("Found " + result.size() + " trending Twitch clips.");
+        System.out.println("Found " + result.size() + " Indian mobile game clips from Twitch.");
         return result;
     }
 }

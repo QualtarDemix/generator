@@ -5,6 +5,523 @@ Format: `[date time] area — what changed and why`
 
 ---
 
+## 2026-06-25 (latest)
+
+### Fix — Disable YouTube analytics queries in Live tab
+- `computePerformanceJson()`: commented out the entire YouTube parallel fetch block — no more `channels.list`, `playlistItems.list`, or `videos.list` calls to YouTube API from the analytics path
+- YouTube result in `/api/performance` now returns an empty array; Live tab YouTube section will show no data (intended)
+- Preserves upload quota entirely for `videos.insert` calls from workers
+
+### Fix — Analytics: Y-axis max now reflects all videos (publishedAt fallback)
+- Videos fetched from YouTube uploads playlist that were not uploaded via this tool had `at=""` (not in `logTimes`) and were excluded from chart data, causing Y-axis to max out at the subset's view count (e.g. 61 instead of 461)
+- `youtubeAnalyticsJson()`: if `logTimes` has no entry for a video, now falls back to `v.getSnippet().getPublishedAt()` from the YouTube API response so all channel videos appear in charts
+
+### Fix — Analytics: removed stale svgTopVideosChart call from chartsHtml
+- `svgTopVideosChart` function was deleted earlier but the call `_c3 = svgTopVideosChart(...)` and its render `(_c3 ? ...)` remained in `buildPlatDetail`, causing a JS ReferenceError at runtime
+- Removed `_c3` variable and its render block entirely; `chartsHtml` now only renders `_c1` (cumulative views) + `_c2` (views by date) in a 2-column grid
+
+### Docs — README updated to reflect current pipeline
+- Architecture diagram rewritten: shows Google Trends → blended keywords → tiktok_search.py → download → upload with FB↔IG exclusion
+- TikTok keywords section split into fixed + trending tables with source/count/examples
+- Pipeline details updated: `google_trends.py` usage, `pytrends` install step, `discoveredVia` tagging, download target 20
+- Dashboard tab descriptions updated: Pool (all-time history), Failures (filters + worker name), Analytics (inline SVG charts), History (source column)
+- Project structure: added `google_trends.py`
+
+### Config — Bump platform upload budgets
+- YT Shorts: 4→5/day, 2→3/run | YT Video: 1→2/day (per-run stays 1)
+- Instagram Reel: 3→4/day, 2→3/run | Facebook Reel: 3→4/day, 2→3/run
+- Facebook Video: 2→3/day, 1→2/run | Dailymotion: 4→5/day, 2→3/run
+- Download target: 15→20 videos/run (covers 3 workers × 5 videos + buffer)
+- YT quota: 5 Shorts + 1 Video = 9,600 units/day per worker — within 10K limit
+
+### Feat — Pool tab: show full history (all-time downloaded videos)
+- `downloadsJson()`: removed `Files.exists` filter — all metadata entries included regardless of whether mp4 is still on disk
+- Added `onDisk` boolean, `downloadedAt`, `discoveredVia` fields to each row
+- Pool JS: greyed-out rows (opacity 0.45 + grayscale thumbnail) for deleted videos; "deleted" badge on title; `discoveredVia` shown as small label under title; size shows `—` for deleted files
+- Stats counters (`fresh`, `partial`, `done`) now count only on-disk videos for accuracy
+
+### Feat — Dynamic trending keyword blending via Google Trends
+- New `google_trends.py`: fetches real-time trending searches from India (pn=IN) + Global (pn=US) and weekly trending from India + Global using pytrends; outputs JSON `{today:[...], week:[...]}`
+- `TikTokApiService.java` rewritten: runs `google_trends.py` first, blends top 3 today + top 2 week trending terms with 4 fixed keywords; passes all with `--keyword-types` to tiktok_search.py; fails silently so fixed keywords always run
+- `tiktok_search.py`: added `keyword` + `keywordType` fields to each video output; accepts `--keyword-types` arg
+- `VideoPost`: added `discoveredVia` field + getter/setter
+- `MediaDownloadService.buildNode()`: stores `discoveredVia` in metadata JSON
+- Install: `pip3 install pytrends`
+
+### Fix — Thumbnails: uploads tab + pool backfill
+- `uploadsJson()`: same prefix bug as history — raw thumbnailUrl stored without `/thumb/{source}/`; fixed
+- `MediaDownloadService`: when skipping already-on-disk video, now downloads thumbnail using fresh CDN URL if jpg is missing; previously thumbnails were only downloaded on fresh video downloads
+
+### Fix — History tab: thumbnails + source column
+- `historyJson()`: was storing raw thumbnailUrl without `/thumb/{source}/` prefix — local filenames were served as broken paths; fixed by tracking source per file and building correct URL (same pattern as downloadsJson)
+- Added `source` field to each history row
+- History table: added Src column showing platform icon via `srcIcon()`
+
+### Fix — FB/Instagram exclusion per worker
+- `EXCLUSIVE` map in `OrchestratorMain`: added `instagram-reel` as exclusive with `facebook-reel` / `facebook-video` (and vice versa) — same video will no longer be uploaded to both FB and IG within the same worker, preventing Meta cross-platform suppression
+
+### Feat — Analytics: inline SVG charts (no external deps)
+- Added `svgViewsChart()`: vertical bar chart grouped by upload date, shows which day's uploads perform best per platform
+- Added `svgTimeVsViews()`: scatter + line chart — each dot is one video at (upload date, views), connected chronologically with a shaded area; hover shows title + view count
+- Added `svgTopVideosChart()`: horizontal bar chart for top 10 videos by views, opacity-graded bars
+- All charts rendered as inline SVG, zero external dependencies
+- Charts appear between the stats bar and top-videos list in every platform's analytics detail panel
+- Fixed: amber border shown on exact-budget segments (should be blue) — copy-paste bug where `complete` used `#ff9800` instead of `#2196f3`
+
+### Fix — Dashboard Failures tab overhaul
+- `failuresJson()`: adds `workerId` (extracted from log filename), `source`, `thumbnailUrl` per failure; sorted newest-first
+- HTML: replaced plain table with thumbnail column, worker badge (colour-coded), source icon, title + error stacked in one cell
+- JS: split into `loadFailures()` (fetch + populate filters) + `renderFailures()` (filter + render)
+- Worker filter dropdown + platform filter dropdown — both update without re-fetching
+- Long error messages truncated to 80 chars with expandable `[more]` link
+
+---
+
+## 2026-06-25
+
+### Feat — TikTok: switch from profile-based to keyword search via TikTokApi + Playwright
+- Replaced profile list (19 accounts) with keyword search: "bhojpuri", "bhojpuri arkestra", "haryanvi dance"
+- New `tiktok_search.py` script (project root) uses `davidteather/TikTok-Api` + Playwright Chromium
+- Calls TikTok internal `api/search/item/full/` — no auth token needed, paginated, returns real view counts
+- `TikTokApiService.java` now runs the Python script via ProcessBuilder, parses JSON lines
+- Result still sorted by views descending, filtered to ≤90s duration
+- Installed: `pip3 install TikTokApi && python3 -m playwright install chromium`
+
+### Fix — Thumbnails: download locally at video-download time
+- TikTok CDN cover URLs are signed and expire within hours — cannot be stored in metadata as-is
+- `VideoPost.thumbnailUrl` made mutable (removed `final`, added `setThumbnailUrl()`)
+- `MediaDownloadService`: after successful video download, HTTP-fetches cover URL → saves as `{postId}_thumb.jpg` in same dir, updates VideoPost with local filename
+- `DashboardMain`: added `/thumb/{source}/{file}` endpoint to serve local jpg files (1-day cache)
+- `downloadsJson()`: prefixes local filenames with `/thumb/{source}/` for correct img src
+- README updated: architecture, content sources, project structure rewritten to reflect TikTok-only download pipeline
+
+### Feat — Re-enable uploads + add TikTok as upload source
+- `run.sh`: uncommented `upload` in `all` mode — full pipeline restored (download → upload)
+- `OrchestratorMain`: added "tiktok" to both source lists so TikTok pool is picked up for upload
+- `DashboardMain`: re-enabled analytics pre-warm on startup
+
+### Feat — Download pipeline: metadata-first, global top-10 across 4 queries
+- Search 4 niches: "bhojpuri", "haryanvi dance", "india cricket viral", "india viral video"
+- Each query fetches 30 candidates (metadata only, no download) = up to 120 total
+- Dedup against already-on-disk videos by postId
+- Global sort by views across all 4 queries combined — take top 10
+- Console logs show: total fetched, skipped, ranked list with views before downloading
+
+### Feat — Dashboard Pool tab: show author, views, likes per video
+- `downloadsJson()` now includes `tiktok` as a source (was missing)
+- Added `author`, `displayName`, `views`, `likes` fields from `engagement` block in metadata
+- Pool table: new Author column (displayName with @handle tooltip), Views (blue), Likes (red)
+- Numbers formatted as 1.2K / 3.4M for readability
+
+### Refactor — downloadViral(): TikTok only, removed all other sources
+- Removed Dailymotion, Bluesky, Reddit, Instagram from download loop
+- Removed budget/pool logic, NicheTrendService, YouTubeTrendService, TrendingHashtagService
+- Now simply: fetch 60 TikTok candidates → skip known IDs → download up to 20 new ones
+- Cleaned up unused imports (BlueskyApiService, DailymotionApiService, RedditApiService)
+
+
+
+### Fix — Dailymotion: better evergreen queries + remove language=hi filter
+
+Replaced generic evergreen queries with targeted Indian sleaze/shock ones: Sapna Choudhary, Anjali Raghav, Pranjal Dahiya, Bhojpuri arkestra/stage, item numbers, rain dance, India viral fight/prank/wedding, etc. Also removed `language=hi` filter — Indian Dailymotion content is often untagged or tagged English, so the filter was cutting out valid results. Queries themselves ensure Indian content without the filter.
+
+---
+
+### Fix — Dailymotion API: wrong duration filter params caused HTTP 400 on all queries
+
+`duration_min`/`duration_max` are not valid Dailymotion API parameters — every query returned HTTP 400, resulting in 0 videos downloaded today. Fixed to use the correct params: `longer_than=5&shorter_than=90`.
+
+---
+
+### Fix — Dailymotion blocklist: add Moviesplanet and related content farms
+
+`Moviesplanet0078655` (Bollywood movie trailers) was not in the blocked accounts list. These videos are copyrighted, 78-80s trailers that fail on YouTube (invalidDescription), Instagram (2207077 copyright rejection), and are too long for Shorts/Reels. Added `moviesplanet0078655`, `moviesplanet`, `filmtrailer`, `bollywoodtrailer` to `BLOCKED_ACCOUNTS`.
+
+---
+
+### Fix — YouTube upload: sanitize description to prevent `invalidDescription` 400
+
+Dailymotion descriptions contain HTML tags, null bytes, and control characters that YouTube rejects with `body.snippet.description: invalidDescription`. Added `sanitizeYouTubeDescription()` to `YouTubeUploadService`: strips HTML tags, null bytes, control chars; truncates to 4900 chars (YouTube 5000-char limit).
+
+---
+
+### Fix — TikTok: full metadata fetch replacing flat-playlist mode
+
+`--flat-playlist --dump-json` returns minimal metadata (no view_count, no description, no tags). Switched to `--skip-download --dump-json` to get full per-video metadata. Now extracts `view_count`, `description`, `tags[]` array, stores description in `videoAltText`. Filters out videos with `view_count > 0 && view_count < 100,000`.
+
+---
+
+### Fix — Downloads: remove view threshold, sort by views, fix DM language filter, revert TikTok
+
+- Removed global 50k view threshold from `Main.java` — was blocking all Indian DM content (which peaks at 10-15k views). Now sort by views descending and take the best, no floor.
+- `DailymotionApiService`: re-added `language=hi`, switched post-fetch sort to `views` (was `engagementScore`).
+- `TikTokApiService`: reverted from hashtag search back to profile-based scraping — yt-dlp hashtag pages return `ERROR: No working app info is available`.
+- `InstagramReelService`: disabled as download source — yt-dlp Instagram tag pages also broken.
+- `run.sh`: commented out `upload` in `all` mode — download-only focus.
+- `DashboardMain`: commented out analytics pre-warm.
+
+---
+
+### Fix — Dailymotion duration filter: shorter_than/longer_than use minutes not seconds
+
+`shorter_than=90` was filtering for under 90 minutes, not 90 seconds — confirmed from Dailymotion docs example (`longer_than=0.35` = 21 seconds). Fixed to `shorter_than=1.5` (90s) and `longer_than=0.08` (5s).
+
+---
+
+### Refactor — TikTok + Instagram: query-driven hashtag search replacing fixed accounts
+
+Replaced hardcoded account lists in `TikTokApiService` and `InstagramReelService` with query-driven hashtag search (`/tag/{hashtag}` on TikTok, `/explore/tags/{hashtag}/` on Instagram). Daily trending topics from `Main.java` are now passed in and converted to hashtags, plus an evergreen set (haryanvidance, sapnachaudhary, bhojpurisong, etc.). Same pattern as Dailymotion — all three sources now respond to the same daily signals.
+
+---
+
+### Feature — Instagram as download source (InstagramReelService)
+
+Added `InstagramReelService.java` — uses yt-dlp `--skip-download --dump-json` on Indian creator `/reels/` pages to fetch viral Reels (view_count ≥ 100k, duration ≤ 90s). Accounts: Sapna Choudhary, Anjali Raghav, Monalisa, Urfi Javed, Nora Fatehi, Virat Kohli, CarryMinati, Bhuvan Bam, and others. Wired into `Main.java` download loop, `SharedPool`, and cleanup/dedup helpers. Note: Instagram may rate-limit unauthenticated yt-dlp; add `--cookies-from-browser chrome` flag if accounts return 0 results.
+
+---
+
+### Fix — Main.java: virality view threshold for all download sources
+
+Added `v.getViews() > 0 && v.getViews() < 50,000` filter to the pool accumulation loop in `Main.java`. Both Dailymotion and TikTok set the `views` field, so low-view videos are now skipped before downloading.
+
+---
+
+## 2026-06-24
+
+### Fix — run.sh: add PATH for launchd scheduled runs
+
+launchd strips the shell environment so `mvn` was not found at 22:28, crashing every scheduled run with exit code 127. Added `export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:..."` at the top of `run.sh`.
+
+---
+
+### Fix — Kotlin stdlib version conflict crashes every run
+
+OkHttp 4.12.0 pulled in `kotlin-stdlib:1.8.21` and `kotlin-stdlib-common:1.9.10` — two Kotlin versions merged into the fat jar causing `NoClassDefFoundError: kotlin/io/CloseableKt` on every OkHttp call. Fixed by adding `<dependencyManagement>` to `pom.xml` pinning all Kotlin stdlib modules to 1.9.10.
+
+---
+
+### Fix — Reddit removed from download loop; NicheTrendService logs HTTP status
+
+Reddit IP-blocks every subreddit RSS feed with 429 on each run — wasting 20+ minutes before crashing. Removed `"reddit"` from download source loop in `Main.java` and `SharedPool.java`. `NicheTrendService` was also silently returning 0 titles on 429; now logs `HTTP 429 — skipping` per subreddit so the reason is visible.
+
+---
+
+### Fix — Instagram re-encoding: force 9:16 aspect ratio (error 2207076)
+
+Instagram Reels require exactly 9:16 (1080×1920). Landscape/square videos were being uploaded with original aspect ratio, causing error code 2207076 (processing failed). Fixed ffmpeg filter to `scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1` with explicit 30fps and 44100Hz audio.
+
+---
+
+### Fix — Instagram upload: cloudflared replaces expired ngrok
+
+ngrok free license expired, breaking Instagram uploads. Replaced with cloudflared quick tunnels (`cloudflared tunnel --url http://localhost:8090`). Reads the `trycloudflare.com` URL from stdout. `killExistingTunnel()` pkills any stale cloudflared process before starting.
+
+---
+
+### Fix — YouTube analytics: fetch ALL channel videos, not just system-uploaded ones
+
+Dashboard was only showing views for videos uploaded via this system (68 total). Now fetches the channel's `uploads` playlist via `channels.list(contentDetails)` → `playlistItems.list` with pagination (up to 500 videos). Batch-fetches stats for all of them. Upload log still used for `uploadedAt`/`hashtags` metadata overlay. Subscriber count now fetched in the same `channels.list` call.
+
+---
+
+### Feature — YouTubeTrendService: YouTube India trending feeds Dailymotion queries
+
+New `YouTubeTrendService` uses the first available worker's YouTube OAuth credential to call `videos.list(chart=mostPopular, regionCode=IN, maxResults=25)`. Extracts keyword phrases from video titles and tags. Results merged into `dailyNicheTopics` alongside NicheTrendService (Reddit) and Google Trends India, all feeding Dailymotion search queries.
+
+---
+
+### Feature — Google Trends daily topics also feed Dailymotion
+
+`TrendingHashtagService.getDailyTopics()` was only used for upload hashtags. Now also merged into `dailyNicheTopics` in `Main.downloadViral()` so Google Trends India topics drive Dailymotion search queries alongside Reddit niche topics and YouTube trending.
+
+---
+
+### Fix — Dailymotion: block news agency accounts; add duration filter to API call
+
+`CGTNEurope`, `ODN`, `wochit-entertainment` and 10 other known news agency re-uploader accounts were appearing in results. Blocked at result-parsing stage. Also added `duration_min=5&duration_max=90` to the Dailymotion API URL — restricts to reel-length clips at the API level, preventing any full movies from being returned.
+
+---
+
+### Fix — AccountWorker stop: download wait respects stopRequested; STOPPING→IDLE in finally
+
+Two bugs: (1) the "wait for download in progress" loop (`60 × 5s = 5 min`) never checked `stopRequested`, so pressing stop while a download was running left the worker stuck in STOPPING for up to 5 minutes. Fixed by adding `&& !stopRequested.get()` to the loop condition. (2) If an exception fired after the upload loop but before `status.set(IDLE)`, the worker stayed STOPPING forever. Fixed by adding `status.compareAndSet(STOPPING, IDLE)` in the `finally` block.
+
+---
+
+### Fix — Dashboard analytics: increase font sizes and lighten dark text
+
+Analytics tab had large areas of near-invisible text — font sizes as small as 0.5rem and colors as dark as #333 on a near-black background. Raised all sub-0.7rem fonts to 0.72–0.9rem. Lightened #333/#444/#555 to #666/#777/#888 across CSS classes and inline JS template literals (platform tiles, goal section, stats bar, top videos, channel rows, hashtag rows).
+
+---
+
+## 2026-06-24 (90)
+
+### Config — Reprioritize content: sleaze first, cheap politics second
+
+**Dailymotion queries**: sleaze/dance queries moved to top (haryanvi dance sexy, bhojpuri song hot, item song hot, sapna choudhary dance, desi girl dance, bollywood hot dance), followed by outrage politics (modi viral video, bjp congress fight, india shocking video). Dropped generic "india news viral" and "india politics viral" — too dry.
+
+**Reddit subreddits**: BollywoodHot / IndianActresses / BollywoodMastizaade / HaryanviSong / BhojpuriSong moved to top. WTFIndia / PublicFreakout / dankinindia next. IndiaSpeaks / unitedstatesofindia / india moved last.
+
+---
+
+## 2026-06-24 (94)
+
+### Feature — TikTok as download source (no auth required)
+
+New `TikTokApiService` — uses yt-dlp `--flat-playlist --dump-json` on hardcoded Indian accounts. No API key or auth needed. Accounts: Anjali Raghav, Pranjal Dahiya, Sapna Choudhary, Pooja Sharma, Bhojpuri Movies, Monalisa, Amrapali Dixit, Urfi Javed, Neha Kakar, Shraddha Kapoor, India Today, NDTV, Zee News.
+
+Videos over 90s skipped at discovery. Added to SharedPool, MediaDownloadService, Main download loop, cleanOldVideos, and normalizedTitles.
+
+---
+
+## 2026-06-24 (93)
+
+### Fix — Skip videos over 90 seconds at download stage
+
+Dailymotion was downloading full movies (1.6GB). Added duration check before download — anything over 90 seconds is skipped with a `[skip] Too long` log line. Applies to all sources.
+
+---
+
+## 2026-06-24 (92)
+
+### Fix — Dailymotion re-enabled with `language=hi` filter
+
+Root cause of German content: `sort=visited` returns globally popular videos regardless of search term. Adding `&language=hi` to the API call correctly returns Hindi content — Bhojpuri songs, Kajal Raghwani, Haryanvi dance etc. Dailymotion and SharedPool both re-enabled.
+
+---
+
+## 2026-06-24 (91)
+
+### Fix — Reddit RSS: 429 retry with 60s backoff; 10s delay between subreddits
+
+Reddit rate-limits unauthenticated RSS requests. Added `fetchSubredditWithRetry()` — on 429, waits 60 seconds and retries up to 3 times. Increased inter-subreddit delay from 3s to 10s to stay under Reddit's rate limit going forward.
+
+---
+
+## 2026-06-24 (90)
+
+### Remove — Dailymotion disabled as download source
+
+Dailymotion API completely ignores search queries — returns German gaming (GameStar DE, GamePro DE), German news, anime, regardless of "haryanvi dance" / "bhojpuri song" / "india viral" queries. SharedPool also updated to stop reading from dailymotion folder.
+
+---
+
+## 2026-06-24 (89)
+
+### Config — Dailymotion re-enabled as download source
+
+Queries already target Indian demographic (haryanvi dance, bhojpuri song, bollywood hot dance, india viral, modi bjp, etc.) — relevant content, no changes needed. Uncommented from download loop.
+
+---
+
+## 2026-06-24 (88)
+
+### Fix — Reddit: remove `reddit.com/r/` from video whitelist; add yt-dlp failure logging
+
+`reddit.com/r/` was in `isNonVideo()` whitelist as "Reddit post with potential native video" — but cross-post/thread links have no downloadable video and always fail. Removed.
+
+All three download methods (`downloadWithFfmpeg`, `downloadReddit`, `downloadWithYtDlp`) now capture output and print the last 5–8 lines from yt-dlp/ffmpeg when a download fails, so the dashboard logs show the actual error instead of just "FAILED".
+
+---
+
+## 2026-06-24 (87)
+
+### Fix — Auto-download triggers when pool has < 3 videos (not just 0)
+
+Changed `AccountWorker` threshold from `availableCount() == 0` to `< 3`. With 1 stale video on disk the old check never fired, so no new content was ever downloaded on Run. Now any pool with fewer than 3 videos triggers `Main.downloadViral()`.
+
+Also removed `"bluesky"` and `"mastodon"` from the `dailyLimits` map in `downloadViral()` — we don't upload to those platforms so they were artificially inflating the required video count.
+
+---
+
+## 2026-06-24 (86)
+
+### Fix — Dashboard: auto-download when pool is empty
+
+When a worker's `run()` finds the pool empty, it now calls `Main.downloadViral()` inline before attempting uploads. A static `downloadInProgress` flag prevents multiple workers from downloading simultaneously — the second and third workers wait up to 5 min for the first to finish, then re-check the pool.
+
+This means clicking Run in the dashboard (or the scheduler firing) will automatically refill the pool when it's empty, with no separate download step needed.
+
+---
+
+## 2026-06-24 (85)
+
+### Remove — Bluesky dropped as content source
+
+`whats-hot` feed (the only unauthenticated option after searchPosts started returning HTTP 403) is a global western feed — gives US tech/celebrity content completely irrelevant to the target demographic. Bluesky's Indian-content user base is negligible. Removed from: `Main.downloadViral()` source loop, `loadExistingNormalizedTitles()`, `cleanOldVideos()`, `SharedPool.reload()`.
+
+Download sources are now: **Dailymotion** (Indian video content via targeted queries) and **Reddit** (YouTube + v.redd.it links from India-specific subreddits).
+
+---
+
+## 2026-06-24 (84)
+
+### Fix — Download pipeline: three sources broken
+
+**Bluesky HTTP 403**: `searchPosts` endpoint now requires auth. All queries returned 403. Reverted to `app.bsky.feed.getFeed` with the public `whats-hot` feed — no auth required. Paginates up to 3 pages per feed to collect enough video posts.
+
+**Dailymotion ERROR: null**: `DailymotionApiService` sets `videoUrl` (page URL) but never sets `playlistUrl`. `MediaDownloadService` was calling `downloadWithFfmpeg(v.getPlaylistUrl(), ...)` → null arg → crash. Fixed by adding a dailymotion branch that uses `downloadWithYtDlp(v.getVideoUrl(), ...)` instead.
+
+**Twitter HTTP 401**: X/Twitter guest token API is dead — all requests return 401. Removed twitter from the download source loop in `Main.downloadViral()`.
+
+**Reddit mostly FAILED**: News subreddits (r/india, r/IndiaSpeaks) post links to news articles, not videos. `isNonVideo` only filtered images — changed to a **whitelist** approach: only keep `v.redd.it`, `youtube.com/watch`, `youtu.be/`, `youtube.com/shorts`, and `reddit.com/r/` links. Everything else (news sites, unknown domains) is skipped immediately, saving time on failed yt-dlp attempts.
+
+---
+
+## 2026-06-24 (83)
+
+### Fix — SimpleTracker: crash when upload log is empty/corrupt
+
+`OrchestratorMain` crashed mid-write at 12:06 (Jackson NoClassDefFoundError in the old jar), truncating `upload_log_worker1.json` to 0 bytes. When `SimpleTracker` tried to load it, `mapper.readTree()` on an empty file returns `null`, and the subsequent `(ObjectNode) null` cast left `this.log = null`, causing a NullPointerException on the first `log.has()` call. This made every dashboard AccountWorker run for worker1 immediately fail with ERROR.
+
+Fix: `SimpleTracker` now checks file length before reading, wraps `readTree` in try-catch, and falls back to an empty ObjectNode on any parse failure. Also repaired the corrupt file on disk by writing `{}`.
+
+---
+
+## 2026-06-23 (82)
+
+### Fix — Stop button: two bugs prevented it from working reliably
+
+**Bug 1 (`AccountWorker.run()`):** `stopRequested.set(false)` at the top of `run()` is kept as-is — it correctly resets the flag at the start of each new run. No changes to the loop boundary check.
+
+**Bug 2 (`WorkerScheduler`):** After a stopped run completed, the worker's status returned to IDLE and the scheduler re-fired it on the next 2-hour interval with no knowledge it had been manually stopped. Fixed: `stopWorker()` now adds the worker ID to a `manuallyStopped` set. `triggerWorker()` checks this set and skips auto-triggers. The flag is cleared on any manual `triggerNow()` or `forceNow()` call, so the worker resumes normally when the user manually runs it.
+
+---
+
+## 2026-06-23 (81)
+
+### Remove — Twitch dropped as content source
+
+Indian gamers stream on YouTube (Mortal, Scout, Jonathan, CarryMinati), not Twitch. Twitch consistently produced Japanese LoL clips, Russian CS clips, and Spanish/Portuguese Free Fire clips — all completely irrelevant.
+
+Removed from: `Main.java` (download loop + import), `SharedPool.java`, `OrchestratorMain.java`, `DashboardMain.java` (source lists, CSS, domain map), `MediaDownloadService.java` (download branch). `TwitchApiService.java` left in place but no longer called.
+
+Deleted `media/viral-reels/twitch/` and all its videos.
+
+---
+
+## 2026-06-23 (80)
+
+### Fix — Dailymotion: reduce daily upload limit to avoid rate limiting
+
+**Problem:** `dailyMax` was 12 per worker. With 3 workers running concurrently and each having an independent in-memory tracker (loaded once at startup), all 3 could each attempt 12 uploads = 36 DM video creates/day. DM's actual per-account limit appears to be ~10-12 total across all accounts. This caused `upload_limit_exceeded` 403 errors, which never call `markUploaded`, so the tracker never counts them and the workers keep retrying.
+
+**Fix:** `dailyMax` 12→4 per worker, `perRunMax` 4→2. With 3 workers: 4×3=12 uploads/day total, 2×3=6 per run cycle. Stays safely under DM's ceiling.
+
+---
+
+## 2026-06-23 (79)
+
+### Fix — Reddit: rich hashtag extraction from post titles
+
+**Problem:** All Reddit posts were tagged with only the subreddit name (e.g. `#india`, `#WTFIndia`). These are useless as upload hashtags.
+
+**Solution — three-layer tag building per post:**
+1. **Subreddit base tags** — each subreddit has a hardcoded set of always-on relevant tags (e.g. `r/WTFIndia` → `#ViralIndia #India #Shocking #WTF`, `r/HaryanviSong` → `#HaryanviSong #HaryanviDance #Desi`)
+2. **Explicit `#hashtags` in the post title** — extracted directly
+3. **Keyword matching** — if the title contains "modi" → `#Modi #BJP #IndianPolitics`; "fight" → `#ViralIndia #Shocking`; "dance" → `#DesiDance #IndianDance`; "sapna" → `#SapnaChoudhary #HaryanviDance`; etc. 17 keywords mapped.
+
+Tags flow into `MetadataHumanizerService.humanize()` as `origTags` and are appended to every platform upload's description/caption.
+
+---
+
+## 2026-06-23 (78)
+
+### Fix — Reddit: remove v.redd.it restriction; download from any linked source
+
+**Problem:** Reddit downloader only accepted posts with native v.redd.it videos. Politics/shock subreddits (`r/india`, `r/WTFIndia`, `r/IndiaSpeaks`) almost never use Reddit video hosting — they link to YouTube, Twitter, news sites, etc. So these subreddits yielded zero downloads.
+
+**RedditApiService:** Removed `v.redd.it` filter. Now accepts any post whose linked URL could be a video. Still skips obvious non-video content: `i.redd.it` images, `imgur` direct images, `reddit.com/gallery/` image albums, and self/text posts (where `[link]` points back to the Reddit post itself).
+
+**URL routing:** v.redd.it links → `postUrl` (permalink), so yt-dlp can merge DASH audio+video with Chrome cookies. External links (YouTube, Twitter, news) → `linkedUrl` directly, passed to generic yt-dlp without cookie requirement.
+
+**MediaDownloadService:** Reddit branch now checks URL type — `reddit.com` or `v.redd.it` → `downloadReddit()` (Chrome cookies), any other URL → `downloadWithYtDlp()` (no cookies). yt-dlp supports 1,000+ sites so YouTube clips, Twitter videos, and news clips linked from Reddit all download automatically.
+
+---
+
+## 2026-06-23 (77)
+
+### Fix — Content sources retargeted to Indian male 18-30 niche
+
+**Problem:** Dailymotion was pulling German gaming content, Bluesky was pulling WNBA/random English posts, Twitch was pulling global top-20 games (Minecraft, Fortnite). Only Reddit and Twitter were correctly targeting the niche.
+
+**NicheTrendService (new):** Scans today's top posts from niche subreddits — politics/controversy (`r/india`, `r/IndiaSpeaks`, `r/unitedstatesofindia`), shock/viral (`r/WTFIndia`, `r/PublicFreakout`, `r/dankinindia`), sleaze (`r/BollywoodHot`, `r/IndianActresses`, `r/BollywoodMastizaade`), dance (`r/HaryanviSong`, `r/BhojpuriSong`). Post titles from these become the day's search queries. This captures what the demographic is actually engaging with, including content Google Trends would never surface.
+
+**DailymotionApiService:** Replaced `sort=trending` (global) with multi-query search using today's niche topics + evergreen base (`haryanvi dance`, `bhojpuri song`, `sapna choudhary`, etc.). Results sorted by engagement, deduped by ID.
+
+**BlueskyApiService:** Replaced global `whats-hot` feed with `searchPosts` endpoint using today's niche topics + evergreen base.
+
+**TwitchApiService:** Replaced global top-20 games with Indian mobile game lookup by name (BGMI, Free Fire, PUBG Mobile, Mobile Legends, CoD Mobile). Uses `/games?name=` endpoint to resolve IDs.
+
+**TrendingHashtagService:** Exposed `getDailyTopics()` as public; increased topic fetch limit 5→10.
+
+**Main.downloadViral():** Now calls `NicheTrendService.getDailyTopics()` before the download loop and passes the result to Bluesky and Dailymotion. Reddit, Twitter, Twitch don't need dynamic queries — they have their own niche targeting.
+
+---
+
+## 2026-06-23 (76)
+
+### Feature — Analytics: goal bars inside platform tabs; Instagram tile; goals for all platforms
+
+**Backend:**
+- Instagram now fetches `followers_count`, `name`, `username` via `GET /v19.0/{ig-user-id}?fields=followers_count,name,username` — stored as `followerCount` and `username` on worker node. No video analytics (still unreliable).
+
+**Frontend:**
+- Removed the separate subscriber goal box at the top.
+- Goal progress bars are now **inside each platform's detail panel** at the top, per worker. Each bar shows count / goal, %, and estimated days at current rate.
+- Goal targets: YouTube 1,000 (Monetisation), Facebook 10,000 (In-stream Ads), Instagram 10,000 (Creator Milestone), Dailymotion 1,000.
+- Added **Instagram tile** — shows when any worker has follower data. Tile shows follower count + mini goal bar. Detail panel shows goal progress bars and "no video analytics" note.
+- Platform tiles now include an inline mini goal bar with follower count + % to goal.
+- `buildPlatDetail()` renders goal section first, then stats bar + top videos + per channel + hashtags (video sections skipped for Instagram).
+
+---
+
+## 2026-06-23 (75)
+
+### Feature — Analytics: follower counts, hashtag box, all videos (not just top 10)
+
+**Backend (`DashboardMain.java`):**
+- YouTube: removed `limit(10)` cap — all fetched videos sent to frontend
+- Facebook: API limit 20→50; added `GET /{page-id}?fields=fan_count` call → `fanCount` on worker node; removed `limit(10)` cap; added `comments` to totals
+- Dailymotion: API limit 20→50; added `GET /me?fields=followers_total` call → `followerCount` on worker node; added `thumbnail_360_url` and `tags` fields to video fetch; removed `limit(10)` cap
+
+**Frontend (`DashboardMain.java`):**
+- Platform tiles: show total followers/fans/subscribers below view count (medium size)
+- `buildPlatDetail()`: stats bar now includes follower count as a cell; per-channel rows show follower badge for all platforms; "TOP VIDEOS" label shows total tracked count; added **hashtag performance section** at bottom of detail panel — computes avg views per tag across all videos, shows top 12 as bar chart in 2 columns with ×count and best-tag callout
+
+---
+
+## 2026-06-23 (74)
+
+### Feature — Analytics: clickable platform tiles with full detail panel
+
+`DashboardMain.java`:
+- Added `_anaPlatform` global to track selected platform across re-renders.
+- Added `switchAnaPlatform(plat)` function — clicking a tile calls this, sets `_anaPlatform`, re-renders the whole analytics section so tile highlights and detail panel update.
+- Added `buildPlatDetail(plat, data)` function — generates the detail panel for the selected platform:
+  - **Stats bar**: 6 large numbers (total views, total likes, comments, avg/video, eng rate, video count) in a dark band across the full width
+  - **Top 5 videos**: thumbnails + title + views/likes + relative view bar — clickable links to the video
+  - **Per channel breakdown**: bar for each worker showing relative views, subscriber badge (YouTube only), likes + video count
+- Platform tiles now show: big view count, total likes, avg/video, engagement rate; clicking selects the platform and expands the detail below
+- Added CSS: `.ana-plat-tile`, `.ana-plat-tile:hover`, `.ana-plat-active`
+
+---
+
+## 2026-06-23 (73)
+
+### Feature — Analytics page rebuilt as subscriber goal tracker
+
+`DashboardMain.java`:
+- **Backend**: Added YouTube channel subscriber count fetch (`channels().list(statistics).setMine(true)`) alongside video stats. Adds `subscriberCount` field to each YouTube worker node in `/api/performance` response.
+- **Frontend**: Replaced the old multi-tab analytics page (hour charts, day charts, tag performance, etc.) with a focused 4-section layout:
+  1. **Subscriber Goal Tracker** — per-worker progress bar to 1,000 subs with estimated days at current rate
+  2. **Top Videos by Views** — top 5 across all platforms (YouTube + Facebook + Dailymotion) with thumbnails and links
+  3. **Platform Totals** — simple view/like counts per platform as tiles
+  4. **Engagement Leaders** — top 5 videos by (likes+comments)/views rate
+- Added `.ana-sub-row` and `.ana-sub-name` CSS classes.
+
+---
+
 ## 2026-06-23 (72)
 
 ### Strategy — Go all in on Haryanvi/Bhojpuri dance for Indian male 18-30

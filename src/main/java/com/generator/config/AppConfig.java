@@ -34,15 +34,14 @@ public class AppConfig {
     public record PlatformConfig(int dailyMax, int perRunMax) {}
 
     public static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
-        // YouTube quota = 10K units/day per project. videos.insert = 1600 units.
-        // 4 Shorts = 6400 units, 1 video = 1600 units → 8000 total. 2000 buffer for retries.
-        // Back off automatically when quota error detected (rate-limited until midnight PT).
-        "youtube-short",  new PlatformConfig(4,  2),
-        "youtube-video",  new PlatformConfig(1,  1),
-        "instagram-reel", new PlatformConfig(3,  2),
-        "facebook-reel",  new PlatformConfig(3,  2),
-        "facebook-video", new PlatformConfig(2,  1),
-        "dailymotion",    new PlatformConfig(12, 4)
+        // YouTube quota = 10K units/day per project (per worker — each has its own GCP project).
+        // videos.insert = 1600 units. 5 Shorts + 1 Video = 9600 units — safe within 10K.
+        "youtube-short",  new PlatformConfig(5,  3),
+        "youtube-video",  new PlatformConfig(2,  1),
+        "instagram-reel", new PlatformConfig(4,  3),
+        "facebook-reel",  new PlatformConfig(4,  3),
+        "facebook-video", new PlatformConfig(3,  2),
+        "dailymotion",    new PlatformConfig(5,  3)  // 5/day per worker × 3 workers = 15 total; watch DM rate-limit (~12-15/day across accounts)
         // "snapchat",    new PlatformConfig(3,  1)  // disabled — awaiting Snap API allowlisting
     );
 

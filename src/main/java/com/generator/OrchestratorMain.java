@@ -130,7 +130,7 @@ public class OrchestratorMain {
             int tooLarge = 0, tooLong = 0, alreadyUploaded = 0, prevFailed = 0, overBudget = 0;
             int remaining = FORCE_BUDGET ? Integer.MAX_VALUE
                     : Math.max(0, (PLATFORM_LIMITS.containsKey(platform) ? PLATFORM_LIMITS.get(platform).dailyMax() : 0) - tracker.countToday(platform));
-            for (String src : List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
+            for (String src : List.of("tiktok", "bluesky", "dailymotion", "reddit", "twitter")) {
                 if (platform.equals(src)) continue; // source exclusion
                 Path meta = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
                 if (!Files.exists(meta)) continue;
@@ -199,7 +199,7 @@ public class OrchestratorMain {
 
         // ── Build combined video pool from all sources, sorted least-uploaded first ──
         List<Map.Entry<String, JsonNode>> pool = new ArrayList<>();
-        for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch", "twitter")) {
+        for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit", "twitter")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) { System.out.println("[" + source + "] metadata.json not found — skipping."); continue; }
             JsonNode videos = mapper.readTree(metaFile.toFile());
@@ -505,9 +505,15 @@ public class OrchestratorMain {
             this.logFile = logFile;
             this.mapper  = mapper;
             Files.createDirectories(logFile.getParent());
-            this.log = Files.exists(logFile)
-                    ? (ObjectNode) mapper.readTree(logFile.toFile())
-                    : mapper.createObjectNode();
+            this.log = mapper.createObjectNode(); // default: empty
+            if (Files.exists(logFile) && logFile.toFile().length() > 0) {
+                try {
+                    JsonNode parsed = mapper.readTree(logFile.toFile());
+                    if (parsed != null && parsed.isObject()) this.log = (ObjectNode) parsed;
+                } catch (Exception ignored) {
+                    System.out.println("[Tracker] " + logFile.getFileName() + " is corrupt — starting fresh.");
+                }
+            }
             if (!log.has("uploads"))         log.set("uploads",         mapper.createObjectNode());
             if (!log.has("daily"))           log.set("daily",           mapper.createObjectNode());
             if (!log.has("failures"))        log.set("failures",        mapper.createObjectNode());
@@ -529,11 +535,14 @@ public class OrchestratorMain {
         // Platforms that share the same channel — uploading to any one blocks the others.
         // Prevents the same video appearing twice on the same account (e.g. as both a
         // Short and a regular video, or as both a Reel and a regular Facebook video).
+        // FB and Instagram are both Meta platforms: the same video on both risks cross-platform
+        // suppression, so instagram-reel is exclusive with facebook-* within the same worker.
         private static final Map<String, Set<String>> EXCLUSIVE = Map.of(
             "youtube-short",  Set.of("youtube-video", "youtube"),
             "youtube-video",  Set.of("youtube-short", "youtube"),
-            "facebook-reel",  Set.of("facebook-video", "facebook"),
-            "facebook-video", Set.of("facebook-reel",  "facebook")
+            "facebook-reel",  Set.of("facebook-video", "facebook", "instagram-reel"),
+            "facebook-video", Set.of("facebook-reel",  "facebook", "instagram-reel"),
+            "instagram-reel", Set.of("facebook-reel",  "facebook-video", "facebook")
         );
 
         /** How many platform uploads this video file has accumulated so far. */

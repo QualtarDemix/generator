@@ -14,7 +14,10 @@ import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.StringReader;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,24 +27,66 @@ public class RedditApiService {
     private static final String BASE_URL  = "https://www.reddit.com/r/%s/top.rss?t=day&limit=25";
     private static final String USER_AGENT = "desktop:com.generator.viral-downloader:v1.0 (by /u/Adorable_Sky4261)";
 
-    // Subreddits — 100% focused on Haryanvi/Bhojpuri dance and Bollywood tease content.
-    // Goal: Indian male 18-30 subscriber growth. One genre, full commitment.
+    // What Indian males actually watch: sleaze first, cheap outrage second, news last.
     private static final List<String> SUBREDDITS = List.of(
-        // Bollywood / tease — highest rewatch, highest sub conversion
+        // Sleaze / provocative dance — top priority, maximum clicks
         "BollywoodHot",
         "IndianActresses",
         "BollywoodMastizaade",
-        // Haryanvi / Bhojpuri — core genre
         "HaryanviSong",
         "BhojpuriSong",
-        // Desi viral — Indian content that spreads on WhatsApp
+        // Shock & outrage — fights, police, viral incidents
+        "WTFIndia",
+        "PublicFreakout",
         "dankinindia",
+        // Cheap politics — controversy, not serious news
+        "IndiaSpeaks",
+        "unitedstatesofindia",
         "india"
     );
 
     // Matches the [link] anchor in RSS HTML content after XML entity decoding
     private static final Pattern LINK_PATTERN = Pattern.compile(
         "href=\"(https?://[^\"]+)\"[^>]*>\\[link\\]", Pattern.CASE_INSENSITIVE
+    );
+
+    // Hashtag pattern — explicit #tags in post titles
+    private static final Pattern HASHTAG_PATTERN = Pattern.compile("#(\\w+)");
+
+    // Base tags per subreddit — always included regardless of title
+    private static final Map<String, List<String>> SUBREDDIT_TAGS = Map.ofEntries(
+        Map.entry("india",               List.of("India", "IndiaNews", "Viral", "Indian")),
+        Map.entry("IndiaSpeaks",         List.of("India", "IndianPolitics", "BJP", "Congress")),
+        Map.entry("unitedstatesofindia", List.of("India", "IndianPolitics", "Viral")),
+        Map.entry("WTFIndia",            List.of("ViralIndia", "India", "Shocking", "WTF")),
+        Map.entry("PublicFreakout",      List.of("Viral", "Shocking", "India")),
+        Map.entry("dankinindia",         List.of("Desi", "India", "Viral", "Funny")),
+        Map.entry("BollywoodHot",        List.of("Bollywood", "BollywoodHot", "IndianActress")),
+        Map.entry("IndianActresses",     List.of("IndianActress", "Bollywood", "Viral")),
+        Map.entry("BollywoodMastizaade", List.of("Bollywood", "Hot", "Desi", "ItemSong")),
+        Map.entry("HaryanviSong",        List.of("HaryanviSong", "HaryanviDance", "Desi")),
+        Map.entry("BhojpuriSong",        List.of("BhojpuriSong", "Bhojpuri", "Desi"))
+    );
+
+    // Keyword → hashtag(s): if the post title contains the keyword, add these tags
+    private static final Map<String, List<String>> KEYWORD_TAGS = Map.ofEntries(
+        Map.entry("modi",      List.of("Modi", "BJP", "IndianPolitics")),
+        Map.entry("bjp",       List.of("BJP", "IndianPolitics")),
+        Map.entry("congress",  List.of("Congress", "IndianPolitics")),
+        Map.entry("rahul",     List.of("RahulGandhi", "Congress", "IndianPolitics")),
+        Map.entry("police",    List.of("IndianPolice", "ViralIndia")),
+        Map.entry("viral",     List.of("ViralIndia", "Viral")),
+        Map.entry("fight",     List.of("ViralIndia", "Shocking")),
+        Map.entry("sapna",     List.of("SapnaChoudhary", "HaryanviDance")),
+        Map.entry("pranjal",   List.of("PranjalDahiya", "HaryanviSong")),
+        Map.entry("bhojpuri",  List.of("BhojpuriSong", "Bhojpuri")),
+        Map.entry("haryanvi",  List.of("HaryanviSong", "HaryanviDance")),
+        Map.entry("bollywood", List.of("Bollywood", "BollywoodSong")),
+        Map.entry("dance",     List.of("DesiDance", "IndianDance")),
+        Map.entry("song",      List.of("IndianSong", "Desi")),
+        Map.entry("up",        List.of("UttarPradesh", "UPNews")),
+        Map.entry("bihar",     List.of("Bihar", "BiharNews")),
+        Map.entry("yogi",      List.of("YogiAdityanath", "UPPolitics"))
     );
 
     private final OkHttpClient client;
@@ -57,10 +102,10 @@ public class RedditApiService {
         for (String subreddit : SUBREDDITS) {
             if (all.size() >= limit) break;
             try {
-                List<VideoPost> posts = fetchSubreddit(subreddit);
+                List<VideoPost> posts = fetchSubredditWithRetry(subreddit);
                 all.addAll(posts);
                 System.out.println("  r/" + subreddit + ": " + posts.size() + " video(s)");
-                Thread.sleep(3000);
+                Thread.sleep(10_000); // 10s between subreddits — stay under Reddit's rate limit
             } catch (Exception e) {
                 System.err.println("  r/" + subreddit + ": error — " + e.getMessage());
             }
@@ -71,6 +116,24 @@ public class RedditApiService {
         return result;
     }
 
+    /** Retries on 429 with a 60-second back-off, up to 3 attempts. */
+    private List<VideoPost> fetchSubredditWithRetry(String subreddit) throws Exception {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                return fetchSubreddit(subreddit);
+            } catch (RateLimitException e) {
+                if (attempt == 3) throw e;
+                System.out.println("  r/" + subreddit + ": 429 rate-limited — waiting 60s (attempt " + attempt + "/3)");
+                Thread.sleep(60_000);
+            }
+        }
+        return List.of();
+    }
+
+    private static class RateLimitException extends Exception {
+        RateLimitException() { super("429 Too Many Requests"); }
+    }
+
     private List<VideoPost> fetchSubreddit(String subreddit) throws Exception {
         String url = String.format(BASE_URL, subreddit);
         Request request = new Request.Builder()
@@ -79,6 +142,7 @@ public class RedditApiService {
             .get().build();
 
         try (Response response = client.newCall(request).execute()) {
+            if (response.code() == 429) throw new RateLimitException();
             if (!response.isSuccessful()) {
                 System.err.println("Reddit RSS error for r/" + subreddit + ": " + response.code());
                 return List.of();
@@ -109,30 +173,94 @@ public class RedditApiService {
 
                 // Extract the [link] URL from RSS HTML content
                 String linkedUrl = extractLink(content);
-                // Only native Reddit-hosted videos (v.redd.it)
-                if (linkedUrl == null || !linkedUrl.contains("v.redd.it")) continue;
+
+                // Skip obvious non-video content: image hosts, galleries, self/text posts
+                if (isNonVideo(linkedUrl, postUrl)) continue;
+
+                // For v.redd.it: use the post permalink so yt-dlp can merge DASH audio+video.
+                // For external links (YouTube, Twitter, news sites): use the link directly.
+                String downloadUrl;
+                if (linkedUrl != null && linkedUrl.contains("v.redd.it")) {
+                    downloadUrl = postUrl;
+                } else if (linkedUrl != null && !linkedUrl.contains("reddit.com")) {
+                    downloadUrl = linkedUrl;
+                } else {
+                    downloadUrl = postUrl; // best-effort; yt-dlp will skip if no video
+                }
+
+                List<String> tags = buildTags(subreddit, title);
 
                 // RSS is already sorted top-descending; use position as rank score
                 VideoPost post = new VideoPost(
                     postId, postUrl, author, author, subreddit,
                     title, "r/" + subreddit,
-                    List.of(subreddit), List.of(), published,
+                    tags, List.of(), published,
                     null, thumb,
                     entries.getLength() - i, 0, 0, 0
                 );
                 post.setSource("reddit");
-                // Use the post permalink — yt-dlp resolves v.redd.it audio+video via the post page
-                post.setVideoUrl(postUrl);
+                post.setVideoUrl(downloadUrl);
                 posts.add(post);
             }
             return posts;
         }
     }
 
+    /**
+     * Builds a rich hashtag list for a Reddit post:
+     * 1. Subreddit base tags (always included)
+     * 2. Explicit #tags written in the post title
+     * 3. Keyword-matched tags from the title (Modi, fight, dance, etc.)
+     */
+    private static List<String> buildTags(String subreddit, String title) {
+        Set<String> tags = new LinkedHashSet<>();
+
+        // 1. Subreddit base tags
+        List<String> base = SUBREDDIT_TAGS.get(subreddit);
+        if (base != null) tags.addAll(base);
+
+        String lower = title == null ? "" : title.toLowerCase();
+
+        // 2. Explicit #hashtags in title
+        if (title != null) {
+            Matcher m = HASHTAG_PATTERN.matcher(title);
+            while (m.find()) tags.add(m.group(1));
+        }
+
+        // 3. Keyword-matched tags
+        for (Map.Entry<String, List<String>> kv : KEYWORD_TAGS.entrySet()) {
+            if (lower.contains(kv.getKey())) tags.addAll(kv.getValue());
+        }
+
+        return new ArrayList<>(tags);
+    }
+
     private String extractLink(String html) {
         if (html == null) return null;
         Matcher m = LINK_PATTERN.matcher(html);
         return m.find() ? m.group(1) : null;
+    }
+
+    /**
+     * Returns true if the link definitely cannot be downloaded as a video.
+     * Uses a whitelist: only v.redd.it, YouTube, and Reddit permalinks are kept.
+     * News articles, image hosts, and unknown sites are all skipped — yt-dlp
+     * cannot download them and they waste time with FAILED attempts.
+     */
+    private static boolean isNonVideo(String linkedUrl, String postUrl) {
+        if (linkedUrl == null) return true; // no [link] means self/text post — skip
+        // Always skip images and galleries
+        if (linkedUrl.contains("i.redd.it")) return true;
+        if (linkedUrl.matches(".*imgur\\.com/[^/]+\\.(jpg|jpeg|png|gif|webp)(\\?.*)?")) return true;
+        if (linkedUrl.contains("reddit.com/gallery/")) return true;
+        if (linkedUrl.equals(postUrl)) return true;
+        // Whitelist: only keep links to known downloadable video sources.
+        // reddit.com/r/ links are cross-posts / thread links with no downloadable video — excluded.
+        boolean isVideo = linkedUrl.contains("v.redd.it")
+                || linkedUrl.contains("youtube.com/watch")
+                || linkedUrl.contains("youtu.be/")
+                || linkedUrl.contains("youtube.com/shorts");
+        return !isVideo;
     }
 
     private String tagText(Element parent, String tag) {

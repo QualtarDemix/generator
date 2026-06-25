@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
 # run.sh — viral video downloader + orchestrator
+
+# Ensure Homebrew and standard bins are on PATH — launchd strips the environment
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 #
 # Usage:
 #   ./run.sh            (download + upload — full pipeline)

@@ -11,10 +11,9 @@ import java.nio.file.Path;
 
 public class InstagramUploadService {
 
-    private static final String GRAPH_URL = "https://graph.facebook.com/v21.0";
-    private static final String NGROK_API = "http://127.0.0.1:4040/api/tunnels";
-    private static final String NGROK_BIN = "/opt/homebrew/bin/ngrok";
-    private static final int    HTTP_PORT = 8090;
+    private static final String GRAPH_URL       = "https://graph.facebook.com/v21.0";
+    private static final String CLOUDFLARED_BIN = "/opt/homebrew/bin/cloudflared";
+    private static final int    HTTP_PORT       = 8090;
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
@@ -54,15 +53,17 @@ public class InstagramUploadService {
     private java.io.File reencodeForInstagram(Path videoPath) throws Exception {
         java.io.File out = java.io.File.createTempFile("ig-reel-", ".mp4");
         out.deleteOnExit();
-        // Instagram Reels: H.264, AAC, max 60s, yuv420p, faststart
+        // Instagram Reels: H.264 high, AAC, 9:16 aspect ratio (1080x1920), yuv420p, faststart.
+        // Landscape/square videos are scaled down and padded with black bars to 9:16.
         ProcessBuilder pb = new ProcessBuilder(
             resolveBin("ffmpeg"), "-i", videoPath.toAbsolutePath().toString(),
             "-t", "60",
             "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
             "-pix_fmt", "yuv420p",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-b:v", "3M", "-maxrate", "3M", "-bufsize", "6M",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+            "-r", "30",
+            "-b:v", "3M", "-maxrate", "4M", "-bufsize", "6M",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart",
             out.getAbsolutePath(), "-y"
         );
@@ -81,8 +82,8 @@ public class InstagramUploadService {
 
         java.io.File reencoded = reencodeForInstagram(videoPath);
 
-        // Kill any existing ngrok so we can bind to HTTP_PORT cleanly
-        killExistingNgrok();
+        // Kill any existing tunnel so we can bind to HTTP_PORT cleanly
+        killExistingTunnel();
 
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(HTTP_PORT), 0);
         final java.io.File servedFile = reencoded;
@@ -95,13 +96,14 @@ public class InstagramUploadService {
         httpServer.start();
         System.out.println("[Instagram] HTTP server started on port " + HTTP_PORT);
 
-        Process ngrokProcess = new ProcessBuilder(NGROK_BIN, "http", String.valueOf(HTTP_PORT))
+        Process tunnelProcess = new ProcessBuilder(CLOUDFLARED_BIN, "tunnel", "--url",
+                "http://localhost:" + HTTP_PORT)
             .redirectErrorStream(true).start();
-        Thread.sleep(2500); // wait for ngrok to establish tunnel
+        Thread.sleep(3000); // wait for tunnel to establish
 
         try {
-            String ngrokUrl = getNgrokUrl();
-            String videoUrl = ngrokUrl + "/" + reencoded.getName();
+            String tunnelUrl = getCloudflaredUrl(tunnelProcess);
+            String videoUrl = tunnelUrl + "/" + reencoded.getName();
             System.out.println("[Instagram] Video URL: " + videoUrl);
 
             FormBody.Builder formBuilder = new FormBody.Builder()
@@ -178,37 +180,46 @@ public class InstagramUploadService {
 
         } finally {
             httpServer.stop(0);
-            ngrokProcess.destroy();
+            tunnelProcess.destroy();
             reencoded.delete();
-            System.out.println("[Instagram] Server and ngrok stopped.");
+            System.out.println("[Instagram] Server and tunnel stopped.");
         }
     }
 
-    private void killExistingNgrok() {
+    private void killExistingTunnel() {
         try {
-            new ProcessBuilder("pkill", "-f", "ngrok").start().waitFor();
+            new ProcessBuilder("pkill", "-f", "cloudflared").start().waitFor();
             Thread.sleep(800);
         } catch (Exception ignored) {}
     }
 
-    private String getNgrokUrl() throws Exception {
-        for (int i = 0; i < 10; i++) {
-            try {
-                Request req = new Request.Builder().url(NGROK_API).get().build();
-                try (Response r = client.newCall(req).execute()) {
-                    JsonNode json = mapper.readTree(r.body().string());
-                    JsonNode tunnels = json.get("tunnels");
-                    if (tunnels != null && !tunnels.isEmpty()) {
-                        for (JsonNode tunnel : tunnels) {
-                            String url = tunnel.path("public_url").asText();
-                            if (url.startsWith("https://")) return url;
-                        }
-                        return tunnels.get(0).path("public_url").asText();
+    /**
+     * Reads cloudflared stdout to find the assigned trycloudflare.com URL.
+     * cloudflared prints: "Your quick Tunnel has been created! Visit it at: https://xxx.trycloudflare.com"
+     */
+    private String getCloudflaredUrl(Process tunnelProcess) throws Exception {
+        java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(tunnelProcess.getInputStream()));
+        java.util.concurrent.ExecutorService exec = java.util.concurrent.Executors.newSingleThreadExecutor();
+        java.util.concurrent.Future<String> future = exec.submit(() -> {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                // cloudflared logs the URL to stderr as JSON — look for trycloudflare.com
+                if (line.contains("trycloudflare.com")) {
+                    int start = line.indexOf("https://");
+                    if (start >= 0) {
+                        String url = line.substring(start).split("\\s")[0].replaceAll("[\"\\\\]", "");
+                        if (url.startsWith("https://")) return url;
                     }
                 }
-            } catch (Exception ignored) {}
-            Thread.sleep(1000);
-        }
-        throw new RuntimeException("ngrok tunnel not available after 10s");
+            }
+            return null;
+        });
+        try {
+            String url = future.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            if (url != null) return url;
+        } catch (Exception ignored) {}
+        exec.shutdownNow();
+        throw new RuntimeException("Cloudflare tunnel URL not found after 15s");
     }
 }

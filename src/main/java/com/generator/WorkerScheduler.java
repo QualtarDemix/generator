@@ -42,6 +42,8 @@ public class WorkerScheduler {
     private final ExecutorService            workerPool;
     private final AtomicBoolean              started = new AtomicBoolean(false);
     private final AtomicBoolean              paused  = new AtomicBoolean(false);
+    // Workers that were manually stopped — scheduler skips auto-triggers until cleared
+    private final java.util.Set<String>      manuallyStopped = ConcurrentHashMap.newKeySet();
     // workerId → epoch-ms of next scheduled fire
     private final Map<String, Long>          nextRunAt = new ConcurrentHashMap<>();
     // workerId → epoch-ms of last actual trigger
@@ -109,12 +111,14 @@ public class WorkerScheduler {
 
     /** Trigger a specific worker immediately (manual run, respects budget). Ignores paused state. */
     public void triggerNow(String workerId) {
+        manuallyStopped.remove(workerId);
         workers.stream().filter(w -> w.workerId().equals(workerId))
                 .findFirst().ifPresent(w -> triggerWorker(w, true));
     }
 
     /** Trigger a specific worker immediately, bypassing daily budget. Ignores paused state. */
     public void forceNow(String workerId) {
+        manuallyStopped.remove(workerId);
         workers.stream().filter(w -> w.workerId().equals(workerId))
                 .findFirst().ifPresent(w -> { w.setForceNextRun(); triggerWorker(w, true); });
     }
@@ -127,10 +131,12 @@ public class WorkerScheduler {
         }
     }
 
-    /** Stop a specific worker gracefully. */
+    /** Stop a specific worker gracefully and prevent the scheduler from re-firing it. */
     public void stopWorker(String workerId) {
+        manuallyStopped.add(workerId);
         workers.stream().filter(w -> w.workerId().equals(workerId))
                 .findFirst().ifPresent(AccountWorker::requestStop);
+        System.out.println("[Scheduler] " + workerId + " manually stopped — will not auto-fire until triggered.");
     }
 
     public void pause()  { paused.set(true);  System.out.println("[Scheduler] Paused.");   persistPaused(); }
@@ -174,6 +180,10 @@ public class WorkerScheduler {
     private void triggerWorker(AccountWorker worker, boolean ignorePaused) {
         if (!ignorePaused && paused.get()) {
             System.out.println("[Scheduler] Paused — skipping trigger for " + worker.workerId());
+            return;
+        }
+        if (!ignorePaused && manuallyStopped.contains(worker.workerId())) {
+            System.out.println("[Scheduler] " + worker.workerId() + " manually stopped — skipping auto-trigger");
             return;
         }
         if (worker.isDisabled()) {

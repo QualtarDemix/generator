@@ -95,6 +95,20 @@ public class YouTubeUploadService {
         return uploadShort(videoPath, title, description, hashtags);
     }
 
+    /** Strips null bytes, control chars, and HTML tags; truncates to YouTube's 5000-char limit. */
+    private static String sanitizeYouTubeDescription(String raw) {
+        if (raw == null) return "";
+        // Strip HTML tags
+        String s = raw.replaceAll("<[^>]*>", " ");
+        // Strip null bytes and non-printable control characters (keep \n \t)
+        s = s.replaceAll("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]", "");
+        // Collapse excessive whitespace/newlines
+        s = s.replaceAll("[ \\t]+", " ").replaceAll("\\n{3,}", "\n\n").trim();
+        // YouTube description limit is 5000 chars
+        if (s.length() > 4900) s = s.substring(0, 4900).trim();
+        return s;
+    }
+
     private String doUpload(Path videoPath, String title, String description, String hashtags, boolean isShort) throws Exception {
         List<String> tags = new ArrayList<>();
         if (isShort) tags.add("shorts");
@@ -105,7 +119,7 @@ public class YouTubeUploadService {
 
         VideoSnippet snippet = new VideoSnippet();
         snippet.setTitle(title);
-        snippet.setDescription(description + "\n\n" + hashtags);
+        snippet.setDescription(sanitizeYouTubeDescription(description + "\n\n" + hashtags));
         snippet.setTags(tags);
         snippet.setCategoryId("27"); // Education/Entertainment
 

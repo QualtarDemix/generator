@@ -59,6 +59,20 @@ public class TrendingHashtagService {
         }
     }
 
+    /**
+     * Returns today's trending search topics from Google Trends India.
+     * Used by content discovery to dynamically drive download queries.
+     * Falls back to an empty list (callers should add their own evergreen base).
+     */
+    public List<String> getDailyTopics() {
+        try {
+            return fetchTrendingTopics();
+        } catch (Exception e) {
+            System.out.println("[Trends] Could not fetch daily topics: " + e.getMessage());
+            return List.of();
+        }
+    }
+
     private List<String> fetchTrendingTopics() throws Exception {
         Request req = new Request.Builder()
             .url(TRENDS_URL)
@@ -81,7 +95,7 @@ public class TrendingHashtagService {
             for (JsonNode search : searches) {
                 String title = search.path("title").path("query").asText();
                 if (!title.isBlank()) topics.add(title);
-                if (topics.size() == 5) break;
+                if (topics.size() == 10) break;
             }
             return topics;
         }

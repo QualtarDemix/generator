@@ -19,49 +19,111 @@ mvn clean package
 |-----|---------------|
 | 🖥 Threads | Per-worker status, platform budget bars (green=ok, blue=full, red=fail, amber=overload), run controls |
 | ⬆ Uploads | All uploads grouped by date with thumbnails |
-| 📦 Pool | Downloaded videos on disk, upload status per file |
-| 📜 History | Per-video cross-platform upload history |
-| ⚠️ Failures | All failed uploads with error messages |
+| 📦 Pool | **All-time** downloaded video history — on-disk videos normal, deleted videos greyed out with "deleted" badge; `discoveredVia` label shows which keyword found each video |
+| 📜 History | Per-video cross-platform upload history with source platform icon |
+| ⚠️ Failures | Failed uploads with thumbnail, worker display name, source icon, truncated error + expand; filterable by worker and platform |
 | 📊 Platforms | Per-platform upload counts, 7-day sparkbar, worker breakdown, success rate |
 | 📡 Live | Real platform data: top videos with thumbnails, views/likes/plays from YouTube/Facebook/Instagram APIs |
-| 📈 Analytics | Scientific insights: best hour/day to post, view velocity, engagement rate, tag performance, genre breakdown, weekly trend |
+| 📈 Analytics | Inline SVG charts (cumulative views + views by date); best hour/day to post, view velocity, engagement rate, tag performance, genre breakdown, weekly trend |
 
 ---
 
 ## Architecture
 
 ```
-Content Sources          Pipeline                Upload Targets
-─────────────────        ────────────────         ──────────────────
-Reddit (12 subs)  ──┐    Download                 YouTube (worker1)
-Bluesky           ──┤ -> Dedup/Filter  -> Groq -> YouTube (worker2)
-Dailymotion       ──┤    Humanize                 Facebook Reel
-Twitch            ──┘    AssignWorker             Facebook Video
-                                                  Dailymotion
-                                                  Instagram (pending)
-                                                  TikTok (pending)
+Download pipeline                                Upload pipeline
+────────────────────────────────────────         ──────────────────────────────────────────
+google_trends.py                                 Worker 1 → YouTube / Facebook / Instagram / Dailymotion
+  India real-time trends  (pn=IN)  ──┐          Worker 2 → YouTube / Facebook / Instagram / Dailymotion
+  Global real-time trends (pn=US)  ──┤          Worker 3 → YouTube / Facebook / Instagram / Dailymotion
+  India weekly trends               ──┤
+  Global weekly trends              ──┘
+       ↓ top 3 today + top 2 week = up to 5 trending keywords
+
+tiktok_search.py
+  Fixed:    bhojpuri           ──┐
+  Fixed:    haryanvi dance     ──┤  blended with trending keywords
+  Fixed:    india cricket      ──┤
+  Fixed:    india funny video  ──┤
+  Trending: [top daily term]   ──┤  (e.g. "FIFA", "IPL Final")
+  Trending: [top weekly term]  ──┤
+  ...up to 9 keywords total    ──┘
+       ↓ up to 9 × 20 = ~180 candidates (metadata only)
+       ↓ skip already-on-disk (by postId)
+       ↓ sort by views globally → top 20
+       ↓ yt-dlp download + thumbnail save
+       ↓ each video tagged with discoveredVia (keyword + type)
+       ↓ Groq AI humanize title/desc/tags
+       ↓ upload to all platforms per worker
+             └─ FB ↔ Instagram exclusive per worker (never both)
 ```
 
-- **Workers**: each worker has its own YouTube channel, Google Cloud project (separate 10K quota/day), and token directory
-- **Scheduler**: runs 3x/day between 8am–10pm via macOS launchd, minimum 3h gap
+- **Download source**: TikTok keyword search via `TikTokApi` Python library + Playwright Chromium
+- **Trending signals**: `google_trends.py` blends India + Global real-time and weekly trending searches; top daily/weekly terms are injected as extra search keywords alongside fixed ones — ensures trending events (FIFA, IPL, elections) are never missed
+- **Workers**: 3 workers, each with its own accounts and upload log (no shared writes)
+- **Exclusive platforms**: same worker never uploads to both Facebook AND Instagram (Meta detects cross-posting and suppresses reach)
+- **Scheduler**: runs via macOS launchd, daily
 - **Metadata**: Groq AI humanizes titles/descriptions/hashtags to avoid exact-copy detection
-- **Dedup**: upload tracker prevents re-uploading the same video
+- **Thumbnails**: downloaded locally at download time (TikTok CDN URLs expire within hours); backfilled for already-on-disk videos
+- **Dedup**: per-worker upload tracker prevents re-uploading the same video; pool shows full all-time history (deleted files greyed out)
 
 ---
 
 ## Content Sources
 
-| Source | Notes |
-|--------|-------|
-| **Reddit** | 12 subreddits via RSS (no auth). 8 global + 4 India-focused. 3s delay between subs to avoid 429. |
-| **Bluesky** | Public API, no auth |
-| **Dailymotion** | Public API |
-| **Twitch** | Top clips via API |
+Target demographic: **Indian male 18–30**. Content priority: Bhojpuri/Haryanvi dance, cricket, viral comedy.
 
-### Reddit Subreddits
-Global: `nextfuckinglevel`, `PublicFreakout`, `interestingasfuck`, `Unexpected`, `maybemaybemaybe`, `AnimalsBeingBros`, `WatchPeopleDieInside`, `funny`
+| Source | Status | Notes |
+|--------|--------|-------|
+| **TikTok** | ✅ ACTIVE (download) | Keyword search via `TikTokApi` + Playwright. 4 queries × 30 = 120 candidates, sorted by views, top 15 downloaded |
+| **Dailymotion** | ❌ DROPPED | HTTP 400 issues with duration filters; content quality inconsistent; replaced by TikTok |
+| **Reddit** | ❌ DROPPED | Persistent 429 rate limiting on all subreddits |
+| **Twitter/X** | ❌ BLOCKED | API search requires paid tier ($100/month). Guest token dead |
+| **Bluesky** | ❌ DROPPED | Western content; Indian content sparse |
 
-India-focused (added for Indian audience targeting): `cricket`, `india`, `dankinindia`, `IndianStreetBets`
+### TikTok Search Keywords
+
+**Fixed keywords** (always run):
+| Keyword | Niche |
+|---------|-------|
+| `bhojpuri` | Bhojpuri songs, stage shows, dance — massive Indian audience |
+| `haryanvi dance` | Haryanvi arkestra, Sapna Choudhary-style content |
+| `india cricket viral` | Cricket moments, celebrations — huge engagement |
+| `india funny video` | Desi comedy, viral clips |
+
+**Trending keywords** (dynamic, injected each run):
+| Source | Count | Example |
+|--------|-------|---------|
+| India real-time trends (`pn=IN`) | top 3 | "FIFA World Cup", "IPL Final" |
+| Global real-time trends (`pn=US`) | top 3 | "Champions League", "Viral Dance" |
+| India weekly trends | top 2 | "Sapna Choudhary", "Bigg Boss" |
+| Global weekly trends | top 2 | "Taylor Swift", "Copa America" |
+
+Each video is tagged with `discoveredVia` (e.g. `"bhojpuri [fixed]"` or `"FIFA World Cup [trending-today]"`) — visible in the Pool tab.
+
+### Pipeline Details
+- `google_trends.py` — fetches India + Global real-time and weekly trending searches via `pytrends`; outputs JSON `{today:[...], week:[]}`; requires `pip3 install pytrends`
+- `tiktok_search.py` — Python script using `TikTokApi` library, calls TikTok's internal search API; accepts `--keywords` and `--keyword-types` args; each result line includes `keyword` + `keywordType`
+- Requires: `pip3 install TikTokApi pytrends && python3 -m playwright install chromium`
+- No `ms_token` needed currently (anonymous sessions work)
+- Filters: max 90s duration, dedup by postId, sort by view count globally across all queries
+- Download target: top 20 videos per run (covers 3 workers × 5 videos + buffer)
+
+---
+
+## Twitter/X API Credentials
+
+Stored for future use (search requires Basic tier — $100/month to activate).
+
+```
+Bearer Token:    AAAAAAAAAAAAAAAAAAAAACiN9wEAAAAAq%2BB4K5e%2FKB4m4xQu%2FiP%2FU98909s%3DGHKeLKwmoowsV4U0Fvkoqo707YUDWq4vt8mkrkSY9jIsU5yAEx
+Consumer Key:    drGwte07Q2dft6NeRQH6uaSnr
+Consumer Secret: TnGCMLp7t9jc29pJcrhwAb4XeVA1Wb3loSDJ5Ssa1NYu9tG6gM
+Access Token:    2060686094727806977-31T6Mm1jMT5KImiOySEDY48AKbIWBd
+Access Secret:   KtdkhGFvfAaSBOiOs9lWOsEpNEqyWyYPLHv5nPLn0Tfph
+```
+
+When activated, target queries: `#HaryanviSong`, `#BhojpuriSong`, `#SapnaChoudhary`, `#ItemSong`, `#DesiGirl`, `#BollywoodHot`, `#ViralIndia`, `#BJP`, `#Modi`
 
 ---
 
@@ -283,9 +345,8 @@ src/
       AppConfig.java           All API keys and config constants
       WorkerConfig.java        Per-worker config model
     download/
-      RedditApiService.java    Reddit RSS fetcher
-      BlueskyApiService.java   Bluesky fetcher
-      MediaDownloadService.java  yt-dlp wrapper
+      TikTokApiService.java    Calls tiktok_search.py, parses JSON, builds VideoPost list
+      MediaDownloadService.java  yt-dlp wrapper + local thumbnail downloader
     upload/
       YouTubeUploadService.java
       FacebookUploadService.java
@@ -301,6 +362,8 @@ src/
       MetadataHumanizerService.java   Groq AI metadata rewrite
       TrendingHashtagService.java     Google Trends IN hashtags
       ScriptGeneratorService.java
+tiktok_search.py        TikTok keyword search (TikTokApi + Playwright); accepts --keyword-types arg
+google_trends.py        Fetches India + Global real-time + weekly trending searches via pytrends
 run.sh                  Main pipeline runner
 smart_run.sh            Scheduled runner (time + gap checks)
 workers.json            Multi-worker configuration

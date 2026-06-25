@@ -87,6 +87,7 @@ public class DashboardMain {
         server.createContext("/api/uploads",       ex -> serveJson(ex, uploadsJson()));
         server.createContext("/api/history",       ex -> serveJson(ex, historyJson()));
         server.createContext("/api/downloads",     ex -> serveJson(ex, downloadsJson()));
+        server.createContext("/thumb/",            ex -> serveThumbnail(ex));
         server.createContext("/api/failures",      ex -> serveJson(ex, failuresJson()));
         server.createContext("/api/platform-stats",ex -> serveJson(ex, platformStatsJson()));
         server.createContext("/api/performance",         ex -> serveJson(ex, performanceJson(false)));
@@ -128,7 +129,6 @@ public class DashboardMain {
         server.start();
         System.out.println("Dashboard → http://localhost:" + PORT);
         try { new ProcessBuilder("open", "http://localhost:" + PORT).start(); } catch (Exception ignored) {}
-        // Pre-warm analytics cache in background so first tab open is instant
         performanceJson(false);
     }
 
@@ -142,6 +142,20 @@ public class DashboardMain {
     }
     private static void serveJson(HttpExchange ex, String json) throws java.io.IOException {
         serve(ex, "application/json", json.getBytes(StandardCharsets.UTF_8));
+    }
+    private static void serveThumbnail(HttpExchange ex) throws java.io.IOException {
+        // /thumb/{source}/{filename}
+        String[] parts = ex.getRequestURI().getPath().split("/", 4);
+        if (parts.length < 4) { ex.sendResponseHeaders(404, -1); return; }
+        String source   = parts[2];
+        String filename = parts[3];
+        Path thumbPath  = Path.of(AppConfig.VIRAL_REELS_DIR, source, filename);
+        if (!Files.exists(thumbPath)) { ex.sendResponseHeaders(404, -1); return; }
+        byte[] data = Files.readAllBytes(thumbPath);
+        ex.getResponseHeaders().set("Content-Type", "image/jpeg");
+        ex.getResponseHeaders().set("Cache-Control", "max-age=86400");
+        ex.sendResponseHeaders(200, data.length);
+        try (var out = ex.getResponseBody()) { out.write(data); }
     }
 
     // ── /api/scheduler/status ────────────────────────────────────────────
@@ -324,7 +338,7 @@ public class DashboardMain {
 
             // Count downloaded videos on disk across all sources
             int dlCount = 0;
-            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = mapper.readTree(metaFile.toFile());
@@ -359,7 +373,7 @@ public class DashboardMain {
             Map<String, String> thumbMap    = new HashMap<>();
             Map<String, String> videoUrlMap = new HashMap<>();
             Map<String, String> sourceMap   = new HashMap<>(); // filename → bluesky/reddit/etc.
-            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 try {
@@ -368,7 +382,10 @@ public class DashboardMain {
                     for (JsonNode v : videos) {
                         String file = v.path("downloadedFile").asText("");
                         if (!file.isEmpty()) {
-                            thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
+                            String rawThumb2 = v.path("thumbnailUrl").asText("");
+                            String thumbUrl2 = (!rawThumb2.isEmpty() && !rawThumb2.startsWith("http"))
+                                    ? "/thumb/" + source + "/" + rawThumb2 : rawThumb2;
+                            thumbMap.put(file,    thumbUrl2);
                             videoUrlMap.put(file, v.path("videoUrl").asText(""));
                             sourceMap.put(file,   source);
                         }
@@ -417,10 +434,11 @@ public class DashboardMain {
 
     private static String historyJson() {
         try {
-            // Build filename → thumbnailUrl/videoUrl lookup from metadata
+            // Build filename → thumbnailUrl/videoUrl/source lookup from metadata
             Map<String, String> thumbMap    = new HashMap<>();
             Map<String, String> videoUrlMap = new HashMap<>();
-            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+            Map<String, String> sourceMap   = new HashMap<>();
+            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = mapper.readTree(metaFile.toFile());
@@ -428,8 +446,12 @@ public class DashboardMain {
                 for (JsonNode v : videos) {
                     String file = v.path("downloadedFile").asText("");
                     if (!file.isEmpty()) {
-                        thumbMap.put(file,    v.path("thumbnailUrl").asText(""));
+                        String rawThumb = v.path("thumbnailUrl").asText("");
+                        String thumbUrl = (!rawThumb.isEmpty() && !rawThumb.startsWith("http"))
+                                ? "/thumb/" + source + "/" + rawThumb : rawThumb;
+                        thumbMap.put(file,    thumbUrl);
                         videoUrlMap.put(file, v.path("videoUrl").asText(""));
+                        sourceMap.put(file,   source);
                     }
                 }
             }
@@ -467,6 +489,7 @@ public class DashboardMain {
                     row.put("uploadCount",  e.getValue().size());
                     row.put("thumbnailUrl", thumbMap.getOrDefault(vf, ""));
                     row.put("videoUrl",     videoUrlMap.getOrDefault(vf, ""));
+                    row.put("source",       sourceMap.getOrDefault(vf, ""));
                     row.put("title", e.getValue().stream().map(n -> n.path("title").asText(""))
                             .filter(t -> !t.isEmpty()).findFirst().orElse(""));
                     row.put("hashtags", e.getValue().stream().map(n -> n.path("hashtags").asText(""))
@@ -503,7 +526,7 @@ public class DashboardMain {
                     }
                 });
             }
-            for (String source : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = m.readTree(metaFile.toFile());
@@ -511,15 +534,25 @@ public class DashboardMain {
                 for (JsonNode v : videos) {
                     String file = v.path("downloadedFile").asText("");
                     if (file.isEmpty()) continue;
-                    if (!Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file))) continue;
+                    boolean onDisk = Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file));
                     ObjectNode row = m.createObjectNode();
                     row.put("source",       source);
                     row.put("file",         file);
+                    row.put("onDisk",       onDisk);
                     row.put("title",        v.path("title").asText(""));
                     row.put("duration",     v.path("durationSeconds").asInt(0));
-                    row.put("fileSize",     new java.io.File(AppConfig.VIRAL_REELS_DIR + "/" + source + "/" + file).length());
-                    row.put("thumbnailUrl", v.path("thumbnailUrl").asText(""));
+                    row.put("downloadedAt", v.path("downloadedAt").asText(""));
+                    row.put("discoveredVia",v.path("discoveredVia").asText(""));
+                    row.put("fileSize",     onDisk ? new java.io.File(AppConfig.VIRAL_REELS_DIR + "/" + source + "/" + file).length() : 0L);
+                    String rawThumb = v.path("thumbnailUrl").asText("");
+                    String thumbUrl = (!rawThumb.isEmpty() && !rawThumb.startsWith("http"))
+                        ? "/thumb/" + source + "/" + rawThumb : rawThumb;
+                    row.put("thumbnailUrl", thumbUrl);
                     row.put("videoUrl",     v.path("videoUrl").asText(""));
+                    row.put("author",       v.path("author").path("handle").asText(""));
+                    row.put("displayName",  v.path("author").path("displayName").asText(""));
+                    row.put("views",        v.path("engagement").path("views").asInt(0));
+                    row.put("likes",        v.path("engagement").path("likes").asInt(0));
                     List<ObjectNode> up = uploadedPlatforms.getOrDefault(file, List.of());
                     ArrayNode upArr = m.createArrayNode(); up.forEach(upArr::add);
                     row.set("uploadedTo", upArr);
@@ -534,24 +567,65 @@ public class DashboardMain {
 
     private static String failuresJson() {
         try {
+            // Build filename → thumbnailUrl/source from metadata
+            Map<String, String> thumbMap  = new HashMap<>();
+            Map<String, String> sourceMap = new HashMap<>();
+            for (String src : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+                Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
+                if (!Files.exists(metaFile)) continue;
+                JsonNode arr = mapper.readTree(metaFile.toFile());
+                for (JsonNode v : arr) {
+                    String file = v.path("downloadedFile").asText("");
+                    if (file.isEmpty()) continue;
+                    String rawThumb = v.path("thumbnailUrl").asText("");
+                    String thumbUrl = (!rawThumb.isEmpty() && !rawThumb.startsWith("http"))
+                            ? "/thumb/" + src + "/" + rawThumb : rawThumb;
+                    thumbMap.put(file, thumbUrl);
+                    sourceMap.put(file, src);
+                }
+            }
+
+            // Build workerId → display name map from live workers list
+            Map<String, String> workerNames = new HashMap<>();
+            for (AccountWorker w : workers) workerNames.put(w.workerId(), w.workerName());
+
             ArrayNode result = mapper.createArrayNode();
             Set<String> seenLogs = new HashSet<>();
             for (Path p : allLogs()) {
                 if (!seenLogs.add(p.toString()) || !Files.exists(p)) continue;
+                // Extract workerId from filename: upload_log_worker1.json → worker1
+                String fname = p.getFileName().toString();
+                String workerId = fname.replace("upload_log_", "").replace(".json", "");
+                if (workerId.equals("upload_log")) workerId = "legacy";
+                String workerLabel = workerNames.getOrDefault(workerId, workerId);
+
                 JsonNode log = mapper.readTree(p.toFile());
+                String wid = workerId;
+                String wlabel = workerLabel;
                 log.path("failures").fields().forEachRemaining(e -> {
+                    String videoFile = e.getKey();
                     for (JsonNode item : e.getValue()) {
                         ObjectNode f = mapper.createObjectNode();
-                        f.put("videoFile", e.getKey());
-                        f.put("platform",  item.path("platform").asText(""));
-                        f.put("failedAt",  item.path("failedAt").asText(""));
-                        f.put("error",     item.path("error").asText(""));
-                        f.put("title",     item.path("title").asText(""));
+                        f.put("videoFile",    videoFile);
+                        f.put("workerId",     wid);
+                        f.put("workerName",   wlabel);
+                        f.put("source",       sourceMap.getOrDefault(videoFile, ""));
+                        f.put("thumbnailUrl", thumbMap.getOrDefault(videoFile, ""));
+                        f.put("platform",     item.path("platform").asText(""));
+                        f.put("failedAt",     item.path("failedAt").asText(""));
+                        f.put("error",        item.path("error").asText(""));
+                        f.put("title",        item.path("title").asText(""));
                         result.add(f);
                     }
                 });
             }
-            return mapper.writeValueAsString(result);
+            // Sort newest first
+            List<JsonNode> sorted = new ArrayList<>();
+            result.forEach(sorted::add);
+            sorted.sort((a, b) -> b.path("failedAt").asText("").compareTo(a.path("failedAt").asText("")));
+            ArrayNode out = mapper.createArrayNode();
+            sorted.forEach(out::add);
+            return mapper.writeValueAsString(out);
         } catch (Exception e) { return "[]"; }
     }
 
@@ -679,7 +753,7 @@ public class DashboardMain {
 
             // Build filename → download-source map (bluesky/reddit/dailymotion/twitch)
             Map<String, String> sourceMap = new HashMap<>();
-            for (String src : List.of("bluesky", "dailymotion", "reddit", "twitch")) {
+            for (String src : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
                 Path mp = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
                 if (!Files.exists(mp)) continue;
                 try {
@@ -696,7 +770,8 @@ public class DashboardMain {
                 .readTimeout(Duration.ofSeconds(20)).build();
 
             // Thread-safe result lists — each worker task appends its ObjectNode
-            List<ObjectNode> ytList = java.util.Collections.synchronizedList(new ArrayList<>());
+            // ytList intentionally empty — YouTube analytics queries disabled
+            List<ObjectNode> ytList = new ArrayList<>();
             List<ObjectNode> fbList = java.util.Collections.synchronizedList(new ArrayList<>());
             List<ObjectNode> igList = java.util.Collections.synchronizedList(new ArrayList<>());
             List<ObjectNode> dmList = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -716,79 +791,8 @@ public class DashboardMain {
                 final JsonNode workerLog = log;
                 final String wid = cfg.id(), wname = cfg.name();
 
-                // ── YouTube (parallel) ────────────────────────────────
-                if (cfg.youtube() != null) {
-                    final WorkerConfig fCfg = cfg;
-                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
-                        try {
-                            List<String> ytIds = new ArrayList<>();
-                            Map<String, String> ytTimes    = new LinkedHashMap<>();
-                            Map<String, String> ytHashtags = new LinkedHashMap<>();
-                            Map<String, String> ytSource   = new LinkedHashMap<>();
-                            workerLog.path("uploads").fields().forEachRemaining(e -> {
-                                String filename = e.getKey();
-                                String fileSrc  = sourceMap.getOrDefault(filename, "");
-                                for (JsonNode item : e.getValue()) {
-                                    if (!item.path("platform").asText("").startsWith("youtube")) continue;
-                                    String id = extractYouTubeId(item.path("url").asText(""));
-                                    if (id != null && !ytTimes.containsKey(id)) {
-                                        ytTimes.put(id, item.path("uploadedAt").asText(""));
-                                        ytHashtags.put(id, item.path("hashtags").asText(""));
-                                        ytSource.put(id, fileSrc);
-                                    }
-                                    if (id != null && !ytIds.contains(id)) ytIds.add(id);
-                                }
-                            });
-                            if (ytIds.isEmpty()) { System.out.println("[YouTube/" + wid + "] No uploaded videos in log."); return; }
-                            System.out.println("[YouTube/" + wid + "] Fetching stats for " + ytIds.size() + " videos...");
-                            YouTube yt = buildYouTubeClient(fCfg.youtube().tokenDir(), fCfg.youtube().resolvedSecretsFile());
-                            ObjectNode wn = mapper.createObjectNode();
-                            wn.put("workerId", wid); wn.put("workerName", wname);
-                            ArrayNode videos = mapper.createArrayNode();
-                            long totViews = 0, totLikes = 0, totComments = 0;
-                            for (int i = 0; i < ytIds.size(); i += 50) {
-                                List<String> batch = ytIds.subList(i, Math.min(i + 50, ytIds.size()));
-                                var resp = yt.videos().list(List.of("statistics", "snippet")).setId(batch).execute();
-                                for (var v : resp.getItems()) {
-                                    long views = 0, likes = 0, coms = 0;
-                                    if (v.getStatistics() != null) {
-                                        views = v.getStatistics().getViewCount()    != null ? v.getStatistics().getViewCount().longValue()    : 0;
-                                        likes = v.getStatistics().getLikeCount()    != null ? v.getStatistics().getLikeCount().longValue()    : 0;
-                                        coms  = v.getStatistics().getCommentCount() != null ? v.getStatistics().getCommentCount().longValue() : 0;
-                                    }
-                                    ObjectNode vn = mapper.createObjectNode();
-                                    vn.put("id", v.getId());
-                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
-                                    vn.put("at", ytTimes.getOrDefault(v.getId(), ""));
-                                    vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
-                                    if (v.getSnippet() != null) {
-                                        vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
-                                        String catId = v.getSnippet().getCategoryId();
-                                        if (catId != null && !catId.isEmpty()) vn.put("categoryId", catId);
-                                        if (v.getSnippet().getTags() != null) {
-                                            ArrayNode tagsNode = mapper.createArrayNode();
-                                            v.getSnippet().getTags().stream().limit(15).forEach(tagsNode::add);
-                                            vn.set("tags", tagsNode);
-                                        }
-                                        var th = v.getSnippet().getThumbnails();
-                                        if (th != null && th.getMedium() != null) vn.put("thumb", th.getMedium().getUrl());
-                                        else if (th != null && th.getDefault() != null) vn.put("thumb", th.getDefault().getUrl());
-                                    }
-                                    vn.put("hashtags", ytHashtags.getOrDefault(v.getId(), ""));
-                                    vn.put("source",   ytSource.getOrDefault(v.getId(), ""));
-                                    videos.add(vn);
-                                    totViews += views; totLikes += likes; totComments += coms;
-                                }
-                            }
-                            List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
-                            sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
-                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
-                            wn.put("totalViews", totViews); wn.put("totalLikes", totLikes); wn.put("totalComments", totComments);
-                            wn.set("videos", top); ytList.add(wn);
-                            System.out.println("[YouTube/" + wid + "] Done — " + totViews + " total views across " + ytIds.size() + " videos.");
-                        } catch (Exception e) { System.out.println("[YouTube/" + wid + "] Error: " + e.getMessage()); }
-                    }, exec));
-                }
+                // ── YouTube analytics disabled — no queries to YouTube other than uploads ──
+                // if (cfg.youtube() != null) { ... }
 
                 // ── Facebook (parallel) ───────────────────────────────
                 if (cfg.facebook() != null && cfg.facebook().isConfigured()) {
@@ -809,9 +813,20 @@ public class DashboardMain {
                                 }
                             });
                             String pageToken = getFbPageToken(fCfg.facebook().pageId(), fCfg.facebook().userToken(), http);
+                            // Fetch page fan count
+                            long fanCount = -1;
+                            try {
+                                okhttp3.Request fanReq = new okhttp3.Request.Builder()
+                                    .url("https://graph.facebook.com/v19.0/" + fCfg.facebook().pageId()
+                                        + "?fields=fan_count&access_token=" + pageToken)
+                                    .get().build();
+                                try (okhttp3.Response fanR = http.newCall(fanReq).execute()) {
+                                    fanCount = mapper.readTree(fanR.body().string()).path("fan_count").asLong(-1);
+                                }
+                            } catch (Exception ignored) {}
                             okhttp3.Request req = new okhttp3.Request.Builder()
                                 .url("https://graph.facebook.com/v19.0/" + fCfg.facebook().pageId()
-                                    + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=20&access_token=" + pageToken)
+                                    + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=50&access_token=" + pageToken)
                                 .get().build();
                             ObjectNode wn = mapper.createObjectNode();
                             wn.put("workerId", wid); wn.put("workerName", wname);
@@ -837,15 +852,40 @@ public class DashboardMain {
                             }
                             List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
                             sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
-                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                            ArrayNode top = mapper.createArrayNode(); sorted.forEach(top::add);
                             wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
+                            wn.put("fanCount", fanCount);
                             wn.set("videos", top); fbList.add(wn);
                             System.out.println("[Facebook/" + wid + "] Done — " + totViews + " total views.");
                         } catch (Exception e) { System.out.println("[Facebook/" + wid + "] Error: " + e.getMessage()); }
                     }, exec));
                 }
 
-                // Instagram skipped in analytics — unreliable, no view counts
+                // ── Instagram — follower count only (no reliable view analytics) ──
+                if (cfg.instagram() != null && cfg.instagram().isConfigured()) {
+                    final WorkerConfig fCfg = cfg;
+                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                        try {
+                            System.out.println("[Instagram/" + wid + "] Fetching follower count...");
+                            okhttp3.Request req = new okhttp3.Request.Builder()
+                                .url("https://graph.facebook.com/v19.0/" + fCfg.instagram().userId()
+                                    + "?fields=followers_count,name,username&access_token=" + fCfg.instagram().accessToken())
+                                .get().build();
+                            ObjectNode wn = mapper.createObjectNode();
+                            wn.put("workerId", wid); wn.put("workerName", wname);
+                            try (okhttp3.Response r = http.newCall(req).execute()) {
+                                JsonNode json = mapper.readTree(r.body().string());
+                                long fc = json.path("followers_count").asLong(-1);
+                                wn.put("followerCount", fc);
+                                String uname = json.path("username").asText("");
+                                if (!uname.isEmpty()) wn.put("username", uname);
+                            }
+                            wn.set("videos", mapper.createArrayNode());
+                            igList.add(wn);
+                            System.out.println("[Instagram/" + wid + "] Done.");
+                        } catch (Exception e) { System.out.println("[Instagram/" + wid + "] Error: " + e.getMessage()); }
+                    }, exec));
+                }
 
                 // ── Dailymotion (parallel) ────────────────────────────
                 if (cfg.dailymotion() != null && cfg.dailymotion().isConfigured()) {
@@ -858,8 +898,18 @@ public class DashboardMain {
                             String dmAccess = dmTok.path("access_token").asText("");
                             if (dmAccess.isEmpty()) { System.out.println("[Dailymotion/" + wid + "] No access token."); return; }
                             System.out.println("[Dailymotion/" + wid + "] Fetching videos...");
+                            // Fetch follower count
+                            long dmFollowers = -1;
+                            try {
+                                okhttp3.Request meReq = new okhttp3.Request.Builder()
+                                    .url("https://api.dailymotion.com/me?fields=followers_total&access_token=" + dmAccess)
+                                    .get().build();
+                                try (okhttp3.Response meR = http.newCall(meReq).execute()) {
+                                    dmFollowers = mapper.readTree(meR.body().string()).path("followers_total").asLong(-1);
+                                }
+                            } catch (Exception ignored) {}
                             okhttp3.Request req = new okhttp3.Request.Builder()
-                                .url("https://api.dailymotion.com/me/videos?fields=id,title,views_total,likes_total,comments_total,created_time&limit=20&access_token=" + dmAccess)
+                                .url("https://api.dailymotion.com/me/videos?fields=id,title,views_total,likes_total,comments_total,created_time,thumbnail_360_url,tags&limit=50&access_token=" + dmAccess)
                                 .get().build();
                             ObjectNode wn = mapper.createObjectNode();
                             wn.put("workerId", wid); wn.put("workerName", wname);
@@ -878,13 +928,18 @@ public class DashboardMain {
                                     long dmTs = v.path("created_time").asLong(0);
                                     vn.put("at", dmTs > 0 ? java.time.Instant.ofEpochSecond(dmTs).toString() : "");
                                     vn.put("url", "https://www.dailymotion.com/video/" + v.path("id").asText(""));
+                                    String dmThumb = v.path("thumbnail_360_url").asText("");
+                                    if (!dmThumb.isEmpty()) vn.put("thumb", dmThumb);
+                                    JsonNode dmTags = v.path("tags");
+                                    if (dmTags.isArray()) vn.set("tags", dmTags);
                                     videos.add(vn); totViews += views; totLikes += likes;
                                 }
                             }
                             List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
                             sorted.sort((a, b) -> Long.compare(b.path("views").asLong(), a.path("views").asLong()));
-                            ArrayNode top = mapper.createArrayNode(); sorted.stream().limit(10).forEach(top::add);
+                            ArrayNode top = mapper.createArrayNode(); sorted.forEach(top::add);
                             wn.put("totalViews", totViews); wn.put("totalLikes", totLikes);
+                            wn.put("followerCount", dmFollowers);
                             wn.set("videos", top); dmList.add(wn);
                             System.out.println("[Dailymotion/" + wid + "] Done — " + totViews + " total views.");
                         } catch (Exception e) { System.out.println("[Dailymotion/" + wid + "] Error: " + e.getMessage()); }
@@ -1200,7 +1255,6 @@ tr:hover td { background: #111122; }
 .src-reddit { background:#1a1008; color:#ff6314; }
 .src-bluesky { background:#06101a; color:#0085ff; }
 .src-dailymotion { background:#060f1a; color:#0066dc; }
-.src-twitch { background:#0f0a1a; color:#9146ff; }
 .fail-row td { background: #130808; }
 
 /* ── Pool stats ─────────────────────────────────────────────────────── */
@@ -1220,7 +1274,7 @@ tr:hover td { background: #111122; }
 .ps-title { font-size: 0.95rem; font-weight: 700; }
 .ps-totals { display: flex; gap: 10px; margin-left: auto; }
 .ps-big { font-size: 1.3rem; font-weight: 800; color: #e0e0f0; line-height: 1; }
-.ps-sub { font-size: 0.62rem; color: #555; margin-top: 2px; text-align: center; }
+.ps-sub { font-size: 0.72rem; color: #888; margin-top: 2px; text-align: center; }
 .ps-num { display: flex; flex-direction: column; align-items: center; }
 
 .ps-worker-row { display: flex; flex-direction: column; gap: 5px; }
@@ -1235,7 +1289,7 @@ tr:hover td { background: #111122; }
 .ps-day { flex: 1; border-radius: 2px 2px 0 0; min-height: 2px; transition: opacity .2s; }
 .ps-day:hover { opacity: .7; }
 .ps-history-label { display: flex; justify-content: space-between;
-                    font-size: 0.58rem; color: #333; margin-top: 2px; }
+                    font-size: 0.68rem; color: #666; margin-top: 2px; }
 .ps-fail-badge { font-size: 0.65rem; color: #ef5350; background: #2a0a0a;
                  padding: 2px 7px; border-radius: 8px; }
 .ps-today-badge { font-size: 0.65rem; color: #4caf50; background: #0a2a0a;
@@ -1251,7 +1305,7 @@ tr:hover td { background: #111122; }
 .live-plat-totals { display: flex; gap: 20px; margin-left: auto; }
 .live-stat { display: flex; flex-direction: column; align-items: center; }
 .live-stat b { font-size: 1.15rem; font-weight: 800; color: #e0e0f0; }
-.live-stat span { font-size: 0.6rem; color: #555; margin-top: 2px; }
+.live-stat span { font-size: 0.72rem; color: #888; margin-top: 2px; }
 .live-worker-section { margin-bottom: 20px; }
 .live-worker-name { font-size: 0.8rem; font-weight: 700; color: #888; margin-bottom: 10px;
                     display: flex; align-items: center; gap: 6px; }
@@ -1262,21 +1316,21 @@ tr:hover td { background: #111122; }
 .live-video-thumb { width: 100%; height: 88px; object-fit: cover; border-radius: 6px; display: block; }
 .live-video-thumb-ph { width: 100%; height: 88px; background: #1e1e40; border-radius: 6px;
                         display: flex; align-items: center; justify-content: center; }
-.live-video-title { font-size: 0.7rem; line-height: 1.4; color: #bbb; max-height: 2.8em;
+.live-video-title { font-size: 0.78rem; line-height: 1.4; color: #ccc; max-height: 2.8em;
                     overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .live-eng-row { display: flex; gap: 8px; }
-.live-eng { display: flex; align-items: center; gap: 2px; font-size: 0.66rem; color: #555; }
-.live-eng b { color: #999; font-weight: 700; }
+.live-eng { display: flex; align-items: center; gap: 2px; font-size: 0.72rem; color: #888; }
+.live-eng b { color: #bbb; font-weight: 700; }
 .live-eng-bar-track { height: 3px; background: #1e1e40; border-radius: 2px; overflow: hidden; }
 .live-eng-bar-fill  { height: 100%; border-radius: 2px; transition: width .4s; }
-.live-empty { color: #444; font-size: 0.82rem; padding: 48px; text-align: center; }
+.live-empty { color: #777; font-size: 0.85rem; padding: 48px; text-align: center; }
 
 /* ── Analytics inner tabs ────────────────────────────────────────────── */
 .ana-inner-tab-bar { display: flex; gap: 2px; margin-bottom: 14px; border-bottom: 1px solid #1e1e36; }
-.ana-inner-tab { padding: 7px 16px; cursor: pointer; font-size: 0.8rem; color: #555;
+.ana-inner-tab { padding: 7px 16px; cursor: pointer; font-size: 0.85rem; color: #888;
                  border-bottom: 2px solid transparent; user-select: none; transition: color .2s;
                  display: flex; align-items: center; gap: 5px; }
-.ana-inner-tab:hover { color: #aaa; }
+.ana-inner-tab:hover { color: #ccc; }
 .ana-inner-tab.active { color: #e0e0f0; border-bottom-color: #e0e0f0; }
 .ana-refresh-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .ana-load-btn { padding: 8px 18px; border-radius: 8px; border: 1px solid #2a2a5a; background: #141428;
@@ -1285,7 +1339,7 @@ tr:hover td { background: #111122; }
 .ana-refresh-btn { padding: 5px 12px; border-radius: 6px; border: 1px solid #2a2a5a; background: transparent;
                    color: #666; cursor: pointer; font-size: 0.75rem; }
 .ana-refresh-btn:hover { color: #aaa; border-color: #4a4a8a; }
-.ana-fetched-at { font-size: 0.65rem; color: #333; }
+.ana-fetched-at { font-size: 0.72rem; color: #666; }
 
 /* ── Analytics tab ───────────────────────────────────────────────────── */
 .ana-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr));
@@ -1297,14 +1351,14 @@ tr:hover td { background: #111122; }
 .ana-refresh-card { display: flex; flex-direction: column; align-items: center;
                     justify-content: center; min-height: 80px; border-color: #1e1e3a !important; }
 .ana-refresh-card:hover { background: #1a1a34 !important; }
-.ana-ov-name { font-size: 0.8rem; font-weight: 700; color: #666; margin-bottom: 10px;
+.ana-ov-name { font-size: 0.85rem; font-weight: 700; color: #999; margin-bottom: 10px;
                display: flex; align-items: center; gap: 6px; }
 .ana-ov-stats { display: flex; gap: 16px; }
 .ana-ov-stat { display: flex; flex-direction: column; }
 .ana-ov-stat b { font-size: 1.25rem; font-weight: 800; line-height: 1.1; }
-.ana-ov-stat span { font-size: 0.58rem; color: #555; margin-top: 2px; }
+.ana-ov-stat span { font-size: 0.72rem; color: #888; margin-top: 2px; }
 
-.ana-section-title { font-size: 0.82rem; font-weight: 700; color: #888;
+.ana-section-title { font-size: 0.9rem; font-weight: 700; color: #aaa;
                      display: flex; align-items: center; gap: 6px; margin-bottom: 12px; }
 .ana-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px,1fr));
             gap: 12px; margin-bottom: 8px; }
@@ -1312,15 +1366,21 @@ tr:hover td { background: #111122; }
             border: 1px solid #1e1e3a; }
 .ana-card-wide { grid-column: span 2; }
 @media (max-width: 640px) { .ana-card-wide { grid-column: span 1; } }
-.ana-card-title { font-size: 0.8rem; font-weight: 700; color: #ccc; margin-bottom: 2px; }
-.ana-card-sub { font-size: 0.62rem; color: #444; }
-.ana-insight { font-size: 0.68rem; color: #666; margin-top: 6px; }
+.ana-card-title { font-size: 0.88rem; font-weight: 700; color: #ddd; margin-bottom: 2px; }
+.ana-card-sub { font-size: 0.72rem; color: #888; }
+.ana-insight { font-size: 0.75rem; color: #999; margin-top: 6px; }
 .ana-row { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
-.ana-label { font-size: 0.63rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+.ana-label { font-size: 0.75rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
              flex-shrink: 0; }
 .ana-bar-track { flex: 1; height: 5px; background: #1e1e40; border-radius: 3px; overflow: hidden; }
 .ana-bar-fill  { height: 100%; border-radius: 3px; }
-.ana-val { font-size: 0.62rem; text-align: right; flex-shrink: 0; }
+.ana-val { font-size: 0.75rem; text-align: right; flex-shrink: 0; }
+.ana-sub-row { margin-bottom: 16px; }
+.ana-sub-row:last-child { margin-bottom: 0; }
+.ana-sub-name { font-size: 0.8rem; font-weight: 700; }
+.ana-plat-tile { flex:1; background:#0d0d22; border:1px solid #1e1e3a; border-radius:10px 10px 0 0; padding:16px; cursor:pointer; transition:background .15s,border-color .15s; min-width:110px; }
+.ana-plat-tile:hover { background:#111128; }
+.ana-plat-active { background:#0f0f1e !important; border-color:#2a2a5a !important; }
 
 /* ── Shared log section ──────────────────────────────────────────────── */
 .log-section { margin-top: 16px; background: #0a0a18; border-radius: 10px;
@@ -1402,13 +1462,13 @@ tr:hover td { background: #111122; }
       <div class="pstat"><b id="pool-partial">-</b><s>partial</s></div>
       <div class="pstat"><b id="pool-done">-</b><s>fully uploaded</s></div>
     </div>
-    <table><thead><tr><th></th><th>Source</th><th>Title</th><th>⏱</th><th>Size</th><th>Uploaded to</th></tr></thead>
+    <table><thead><tr><th></th><th>Source</th><th>Author</th><th>Title</th><th>⏱</th><th>👁 Views</th><th>❤️ Likes</th><th>Size</th><th>Uploaded to</th></tr></thead>
     <tbody id="pool-body"></tbody></table>
   </div>
 
   <!-- History tab -->
   <div class="panel" id="tab-history">
-    <table><thead><tr><th></th><th>Title</th><th>Hashtags</th><th>Platforms</th><th>Last upload</th></tr></thead>
+    <table><thead><tr><th></th><th>Src</th><th>Title</th><th>Hashtags</th><th>Platforms</th><th>Last upload</th></tr></thead>
     <tbody id="hist-body"></tbody></table>
   </div>
 
@@ -1429,7 +1489,16 @@ tr:hover td { background: #111122; }
 
   <!-- Failures tab -->
   <div class="panel" id="tab-failures">
-    <table><thead><tr><th>File</th><th>Platform</th><th>Title</th><th>Error</th><th>Failed at</th></tr></thead>
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
+      <span id="fail-count" style="font-size:.8rem;color:#888"></span>
+      <select id="fail-filter-worker" onchange="renderFailures()" style="font-size:.75rem;background:#1e1e2e;color:#ccc;border:1px solid #333;border-radius:4px;padding:2px 6px">
+        <option value="">All workers</option>
+      </select>
+      <select id="fail-filter-plat" onchange="renderFailures()" style="font-size:.75rem;background:#1e1e2e;color:#ccc;border:1px solid #333;border-radius:4px;padding:2px 6px">
+        <option value="">All platforms</option>
+      </select>
+    </div>
+    <table><thead><tr><th></th><th>Worker</th><th>Src</th><th>Platform</th><th>Title / Error</th><th>Failed at</th></tr></thead>
     <tbody id="fail-body"></tbody></table>
   </div>
 </div>
@@ -1552,7 +1621,7 @@ async function loadWorkers() {
       const trackBorder = overload ? '1px solid #ff9800' : complete ? '1px solid #2196f3' : 'none';
       const segW = (100 / max).toFixed(2);
       const segs = attempts.map(r =>
-        `<div style="width:${segW}%;height:100%;background:${r==='ok'?(complete||overload?'#2196f3':'#4caf50'):'#ef5350'};display:inline-block;border-radius:1px;margin-right:1px;box-sizing:border-box"></div>`
+        `<div style="width:${segW}%;height:100%;background:${r==='ok'?(overload?'#ff9800':complete?'#2196f3':'#4caf50'):'#ef5350'};display:inline-block;border-radius:1px;margin-right:1px;box-sizing:border-box"></div>`
       ).join('');
       const empty = Math.max(0, max - attempts.length);
       const emptySegs = Array(empty).fill(
@@ -1767,23 +1836,38 @@ async function loadUploads() {
 async function loadPool() {
   const data = await api('/api/downloads');
   if (!data) return;
-  const fresh   = data.filter(d => !d.uploadedTo?.length);
-  const partial = data.filter(d => d.uploadedTo?.length > 0 && d.uploadedTo.length < 4);
+  const onDisk  = data.filter(d => d.onDisk);
+  const fresh   = onDisk.filter(d => !d.uploadedTo?.length);
+  const partial = onDisk.filter(d => d.uploadedTo?.length > 0 && d.uploadedTo.length < 4);
   const done    = data.filter(d => d.uploadedTo?.length >= 4);
+  const deleted = data.filter(d => !d.onDisk);
   set('pool-total',   data.length);
   set('pool-fresh',   fresh.length);
   set('pool-partial', partial.length);
   set('pool-done',    done.length);
+  const fmtNum = n => n >= 1000000 ? (n/1000000).toFixed(1)+'M' : n >= 1000 ? (n/1000).toFixed(1)+'K' : (n||0).toString();
   document.getElementById('pool-body').innerHTML = data.map(d => {
+    const gone = !d.onDisk;
+    const rowStyle = gone ? 'opacity:.45' : '';
     const img = d.thumbnailUrl
-      ? `<a href="${d.videoUrl||'#'}" target="_blank"><img class="thumb" src="${d.thumbnailUrl}" loading="lazy"></a>`
+      ? `<img class="thumb" src="${d.thumbnailUrl}" loading="lazy" style="${gone?'filter:grayscale(1)':''}">`
       : `<div class="thumb-ph">${srcIcon(d.source)}</div>`;
-    return `<tr>
+    const authorLabel = d.displayName ? `<span title="@${d.author||''}">${esc(d.displayName)}</span>` : (d.author ? `@${esc(d.author)}` : '—');
+    const via = d.discoveredVia ? `<div style="font-size:.6rem;color:#6666aa;margin-top:2px" title="Found via: ${esc(d.discoveredVia)}">${esc(d.discoveredVia.substring(0,30))}</div>` : '';
+    const diskBadge = gone ? `<span style="font-size:.6rem;background:#2a1a1a;color:#ef5350;border-radius:3px;padding:1px 4px;margin-left:4px">deleted</span>` : '';
+    const sizeTxt = d.onDisk && d.fileSize > 0 ? (d.fileSize/1024/1024).toFixed(1)+' MB' : '—';
+    return `<tr style="${rowStyle}">
       <td style="padding:6px 10px">${img}</td>
       <td><span style="font-size:.75rem">${srcIcon(d.source)} ${d.source}</span></td>
-      <td>${esc(d.title)}</td>
+      <td style="font-size:.8rem;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${authorLabel}</td>
+      <td style="max-width:220px" title="${esc(d.title)}">
+        <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.title)}${diskBadge}</div>
+        ${via}
+      </td>
       <td>${d.duration > 0 ? d.duration+'s' : '—'}</td>
-      <td>${(d.fileSize/1024/1024).toFixed(1)} MB</td>
+      <td style="font-weight:600;color:#64b5f6">${d.views > 0 ? fmtNum(d.views) : '—'}</td>
+      <td style="color:#ef9a9a">${d.likes > 0 ? fmtNum(d.likes) : '—'}</td>
+      <td style="font-size:.72rem;color:#666">${sizeTxt}</td>
       <td>${(d.uploadedTo||[]).map(u=>platTag(u.platform)).join('')}</td>
     </tr>`;
   }).join('');
@@ -1800,6 +1884,7 @@ async function loadHistory() {
     const tags = (r.hashtags||'').trim();
     return `<tr>
       <td style="padding:6px 10px">${img}</td>
+      <td style="padding:4px 6px">${srcIcon(r.source)}</td>
       <td>
         <div style="font-size:.82rem">${esc(r.title)}</div>
         <div style="font-size:.65rem;color:#444;margin-top:2px">${r.videoFile}</div>
@@ -1812,18 +1897,57 @@ async function loadHistory() {
 }
 
 // ── Failures ──────────────────────────────────────────────────────────
+let _failData = [];
 async function loadFailures() {
   const data = await api('/api/failures');
   if (!data) return;
-  document.getElementById('fail-body').innerHTML = data.map(f =>
-    `<tr class="fail-row">
-      <td style="font-size:.68rem">${f.videoFile}</td>
+  _failData = data;
+
+  // Populate worker filter
+  const wSel = document.getElementById('fail-filter-worker');
+  const pSel = document.getElementById('fail-filter-plat');
+  const workers = [...new Set(data.map(f => f.workerId).filter(Boolean))].sort();
+  const plats   = [...new Set(data.map(f => f.platform).filter(Boolean))].sort();
+  const curW = wSel.value, curP = pSel.value;
+  wSel.innerHTML = '<option value="">All workers</option>' + workers.map(w => `<option value="${w}" ${w===curW?'selected':''}>${w}</option>`).join('');
+  pSel.innerHTML = '<option value="">All platforms</option>' + plats.map(p => `<option value="${p}" ${p===curP?'selected':''}>${p}</option>`).join('');
+
+  renderFailures();
+}
+
+function renderFailures() {
+  const wFilter = document.getElementById('fail-filter-worker').value;
+  const pFilter = document.getElementById('fail-filter-plat').value;
+  const rows = _failData.filter(f =>
+    (!wFilter || f.workerId === wFilter) &&
+    (!pFilter || f.platform === pFilter)
+  );
+  document.getElementById('fail-count').textContent = rows.length + ' failure' + (rows.length !== 1 ? 's' : '') + (_failData.length !== rows.length ? ' (filtered from ' + _failData.length + ')' : '');
+
+  document.getElementById('fail-body').innerHTML = rows.map((f, i) => {
+    const thumb = f.thumbnailUrl
+      ? `<img src="${f.thumbnailUrl}" width="48" height="27" style="border-radius:3px;object-fit:cover;display:block" onerror="this.style.display='none'">`
+      : `<div style="width:48px;height:27px;background:#222;border-radius:3px"></div>`;
+    const shortErr = (f.error || '').length > 80 ? f.error.substring(0, 80) + '…' : (f.error || '');
+    const hasLong  = (f.error || '').length > 80;
+    const errHtml  = hasLong
+      ? `<span class="err-short" id="es${i}" style="color:#ef5350;font-size:.72rem">${esc(shortErr)} <a href="#" onclick="this.closest('tr').querySelector('.err-full').style.display='';this.closest('tr').querySelector('.err-short').style.display='none';return false" style="color:#aaa;font-size:.68rem">[more]</a></span><span class="err-full" style="display:none;color:#ef5350;font-size:.72rem">${esc(f.error)}</span>`
+      : `<span style="color:#ef5350;font-size:.72rem">${esc(f.error)}</span>`;
+    const workerColor = ['#e94560','#2196f3','#ff9800','#9c27b0','#4caf50','#00bcd4'];
+    const wIdx = ['worker1','worker2','worker3','worker4','worker5'].indexOf(f.workerId);
+    const wColor = wIdx >= 0 ? workerColor[wIdx] : '#888';
+    return `<tr class="fail-row">
+      <td style="padding:4px">${thumb}</td>
+      <td><span style="font-size:.7rem;color:${wColor};font-weight:600">${esc(f.workerName||f.workerId||'?')}</span></td>
+      <td>${srcIcon(f.source)}</td>
       <td>${platTag(f.platform)}</td>
-      <td>${esc(f.title)}</td>
-      <td style="color:#ef5350;font-size:.72rem">${esc(f.error)}</td>
-      <td style="font-size:.68rem;color:#555">${fmt(f.failedAt)}</td>
-    </tr>`
-  ).join('');
+      <td>
+        <div style="font-size:.75rem;color:#ccc;margin-bottom:3px">${esc(f.title||f.videoFile)}</div>
+        ${errHtml}
+      </td>
+      <td style="font-size:.68rem;color:#555;white-space:nowrap">${fmt(f.failedAt)}</td>
+    </tr>`;
+  }).join('');
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -1855,10 +1979,101 @@ function uploadThumb(platform, url) {
 }
 
 function srcIcon(s) {
-  const domains = {reddit:'reddit.com', twitch:'twitch.tv', dailymotion:'dailymotion.com', bluesky:'bsky.app'};
+  const domains = {reddit:'reddit.com', dailymotion:'dailymotion.com', bluesky:'bsky.app', twitter:'x.com', tiktok:'tiktok.com'};
   const d = domains[s];
   return d ? `<img src="${FAVICON}${d}" width="14" height="14" style="border-radius:3px;vertical-align:middle">` : '📁';
 }
+
+// ── Inline SVG Charts (zero external deps) ────────────────────────────
+const CHART_BG   = '#1a1a35';
+const CHART_GRID = '#2d2d52';
+const CHART_LBL  = '#9999bb';
+const CHART_TTL  = '#d0d0f0';
+
+function chartWrap(title, svgBody, W, H) {
+  return `<div style="background:${CHART_BG};border-radius:8px;padding:14px 16px">
+    <div style="font-size:.78rem;font-weight:700;color:${CHART_TTL};letter-spacing:.05em;margin-bottom:10px">${title}</div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;overflow:visible">${svgBody}</svg>
+  </div>`;
+}
+
+function svgCumulativeViews(vids, color) {
+  // Sort videos by upload date, build running total of views
+  const sorted = vids.filter(v => v.at && (v.views||0) >= 0)
+    .map(v => ({ day: v.at.substring(0,10), views: v.views||0 }))
+    .sort((a,b) => a.day.localeCompare(b.day));
+  if (sorted.length < 2) return '';
+  // Accumulate per day
+  const byDay = {};
+  sorted.forEach(v => { byDay[v.day] = (byDay[v.day]||0) + v.views; });
+  const days = Object.keys(byDay).sort();
+  const cumVals = [];
+  let running = 0;
+  days.forEach(d => { running += byDay[d]; cumVals.push(running); });
+  const maxV = Math.max(...cumVals, 1);
+  const W=420, H=130, PL=56, PB=22, PT=8, PR=8;
+  const cW=W-PL-PR, cH=H-PB-PT;
+  const n = days.length;
+  const cx = i => (PL + Math.round(i/(n-1)*cW));
+  const cy = v => (PT + Math.round((1-v/maxV)*cH));
+  const linePts = cumVals.map((_,i)=>`${cx(i)},${cy(cumVals[i])}`).join(' ');
+  const areaPts = `${cx(0)},${PT+cH} `+cumVals.map((_,i)=>`${cx(i)},${cy(cumVals[i])}`).join(' ')+` ${cx(n-1)},${PT+cH}`;
+  const yTicks = [0,.5,1].map(f => {
+    const y = (PT + cH*(1-f)).toFixed(1);
+    return `<line x1="${PL}" y1="${y}" x2="${W-PR}" y2="${y}" stroke="${CHART_GRID}" stroke-width="1"/>
+            <text x="${PL-5}" y="${+y+4}" text-anchor="end" font-size="10" fill="${CHART_LBL}" font-family="monospace">${fmtNum(Math.round(maxV*f))}</text>`;
+  }).join('');
+  const skip = Math.max(1, Math.floor(n/5));
+  const xLabels = days.filter((_,i)=>i%skip===0||i===n-1).map((d,_,__,i=days.indexOf(d))=>
+    `<text x="${cx(i)}" y="${H-4}" text-anchor="middle" font-size="10" fill="${CHART_LBL}">${d.substring(5)}</text>`
+  ).join('');
+  // Milestone dot at end
+  const endDot = `<circle cx="${cx(n-1)}" cy="${cy(maxV)}" r="4" fill="${color}" stroke="${CHART_BG}" stroke-width="2"/>
+    <text x="${cx(n-1)+7}" y="${cy(maxV)+4}" font-size="10" fill="${color}" font-weight="700">${fmtNum(maxV)}</text>`;
+  const body = yTicks
+    + `<polygon points="${areaPts}" fill="${color}" opacity=".15"/>`
+    + `<polyline points="${linePts}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round"/>`
+    + endDot + xLabels;
+  return chartWrap('CUMULATIVE VIEWS', body, W, H);
+}
+
+function svgDateVsViews(vids, color) {
+  const byDay = {};
+  vids.forEach(v => {
+    const day = (v.at || '').substring(0, 10);
+    if (!day) return;
+    byDay[day] = (byDay[day] || 0) + (v.views || 0);
+  });
+  const days = Object.keys(byDay).sort();
+  if (days.length < 2) return '';
+  const vals = days.map(d => byDay[d]);
+  const maxV = Math.max(...vals, 1);
+  const W=420, H=130, PL=52, PB=22, PT=8, PR=8;
+  const cW=W-PL-PR, cH=H-PB-PT;
+  const n = days.length;
+  const cx = i => (PL + Math.round(i/(n-1)*cW));
+  const cy = v => (PT + Math.round((1-v/maxV)*cH));
+  const linePts = days.map((_,i)=>`${cx(i)},${cy(vals[i])}`).join(' ');
+  const areaPts = `${cx(0)},${PT+cH} `+days.map((_,i)=>`${cx(i)},${cy(vals[i])}`).join(' ')+` ${cx(n-1)},${PT+cH}`;
+  const yTicks = [0,.5,1].map(f => {
+    const y = (PT + cH*(1-f)).toFixed(1);
+    return `<line x1="${PL}" y1="${y}" x2="${W-PR}" y2="${y}" stroke="${CHART_GRID}" stroke-width="1"/>
+            <text x="${PL-5}" y="${+y+4}" text-anchor="end" font-size="10" fill="${CHART_LBL}" font-family="monospace">${fmtNum(Math.round(maxV*f))}</text>`;
+  }).join('');
+  const skip = Math.max(1, Math.floor(n/5));
+  const xLabels = days.filter((_,i)=>i%skip===0||i===n-1).map((d,_,__,i=days.indexOf(d))=>
+    `<text x="${cx(i)}" y="${H-4}" text-anchor="middle" font-size="10" fill="${CHART_LBL}">${d.substring(5)}</text>`
+  ).join('');
+  const dots = days.map((d,i)=>
+    `<circle cx="${cx(i)}" cy="${cy(vals[i])}" r="3" fill="${color}" stroke="${CHART_BG}" stroke-width="1.5"><title>${d}: ${fmtNum(vals[i])}</title></circle>`
+  ).join('');
+  const body = yTicks
+    + `<polygon points="${areaPts}" fill="${color}" opacity=".18"/>`
+    + `<polyline points="${linePts}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round"/>`
+    + dots + xLabels;
+  return chartWrap('VIEWS TREND (DATE)', body, W, H);
+}
+
 
 // ── Platform Stats ────────────────────────────────────────────────────
 const WORKER_COLORS = ['#e94560','#2196f3','#ff9800','#9c27b0','#4caf50','#00bcd4'];
@@ -1955,6 +2170,7 @@ function fmtNum(n) {
 let _anaData     = null;
 let _anaTab      = 'yt';
 let _anaFetchedAt = null;
+let _anaPlatform  = 'yt';
 
 function loadAnalytics() {
   if (_anaData) { renderAnaTab(_anaTab); return; }
@@ -2007,435 +2223,306 @@ function renderAnaTab(activeTab) {
   const container = document.getElementById('ana-content');
   try {
 
-  const ytVideos = data.youtube?.flatMap(w => w.videos || []) || [];
-  const fbVideos = data.facebook?.flatMap(w => w.videos || []) || [];
-  const dmVideos = data.dailymotion?.flatMap(w => w.videos || []) || [];
+  const ytWorkers = data.youtube     || [];
+  const fbWorkers = data.facebook    || [];
+  const igWorkers = data.instagram   || [];
+  const dmWorkers = data.dailymotion || [];
+  const ytVids = ytWorkers.flatMap(w => w.videos || []);
+  const fbVids = fbWorkers.flatMap(w => w.videos || []);
+  const dmVids = dmWorkers.flatMap(w => w.videos || []);
 
-  if (!ytVideos.length && !fbVideos.length && !dmVideos.length) {
-    container.innerHTML = '<div class="live-empty">No analytics data yet — check the Logs tab for fetch status.</div>';
+  const hasAnyData = ytVids.length||fbVids.length||dmVids.length
+    ||ytWorkers.some(w=>(w.subscriberCount??-1)>=0)
+    ||fbWorkers.some(w=>(w.fanCount??-1)>=0)
+    ||igWorkers.some(w=>(w.followerCount??-1)>=0)
+    ||dmWorkers.some(w=>(w.followerCount??-1)>=0);
+
+  if (!hasAnyData) {
+    container.innerHTML = '<div class="live-empty">No analytics data yet \u2014 check the Logs tab.</div>';
     return;
   }
 
-  // ── Totals ───────────────────────────────────────────────────────────
-  const ytViews = data.youtube?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
-  const ytLikes = data.youtube?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
-  const ytComs  = data.youtube?.reduce((s,w)=>s+(w.totalComments||0),0)||0;
-  const ytEng   = ytViews>0 ? ((ytLikes+ytComs)/ytViews*100).toFixed(2)+'%' : '—';
-  const fbViews = data.facebook?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
-  const fbLikes = data.facebook?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
-  const fbEng   = fbViews>0 ? ((fbLikes)/fbViews*100).toFixed(2)+'%' : '—';
-  const dmViews  = data.dailymotion?.reduce((s,w)=>s+(w.totalViews||0),0)||0;
-  const dmLikes  = data.dailymotion?.reduce((s,w)=>s+(w.totalLikes||0),0)||0;
-  const dmEng    = dmViews>0 ? ((dmLikes)/dmViews*100).toFixed(2)+'%' : '—';
+  // Pick a valid default platform
+  const validPlats = [
+    ytVids.length||ytWorkers.some(w=>(w.subscriberCount??-1)>=0) ? 'yt':null,
+    fbVids.length||fbWorkers.some(w=>(w.fanCount??-1)>=0)        ? 'fb':null,
+    igWorkers.some(w=>(w.followerCount??-1)>=0)                  ? 'ig':null,
+    dmVids.length||dmWorkers.some(w=>(w.followerCount??-1)>=0)   ? 'dm':null,
+  ].filter(Boolean);
+  if (!validPlats.includes(_anaPlatform)) _anaPlatform = validPlats[0]||'yt';
 
-  // Ensure activeTab is valid
-  const validTabs = [ytVideos.length?'yt':null, fbVideos.length?'fb':null, dmVideos.length?'dm':null].filter(Boolean);
-  if (!validTabs.includes(activeTab)) activeTab = validTabs[0] || 'yt';
+  const GOALS   = {yt:1000,   fb:10000, ig:10000, dm:1000};
+  const GOAL_LBL= {yt:'Monetisation', fb:'In-stream Ads', ig:'Creator Milestone', dm:'Monetisation'};
 
-  // ── Platform panels ──────────────────────────────────────────────────
-  function platPanel(id, videos, metricField, color1, color2, hasTagData, hasCat) {
-    const hasSrc = videos.some(v => v.source);
-    const cards = [
-      anaHourChart(videos,'at',metricField,'Best Hour to Post',color1,'avg '+metricField+' by upload hour (local time)'),
-      anaDowChart(videos,'at',metricField,'Best Day to Post',color2,'avg '+metricField+' by weekday'),
-      anaWeeklyTrend(videos,'at',metricField,'Weekly Trend',color1,'avg '+metricField+' per calendar week \u2014 momentum'),
-      anaVelocity(videos,metricField,'View Velocity',color1,metricField+'/day since upload \u2014 age-normalised'),
-      anaEngRate(videos,metricField,'Engagement Leaders',color1,'(likes+comments)\u00f7'+metricField+' \u2014 audience pull'),
-      hasSrc ? anaSourcePerf(videos,metricField,'Content Source Performance',color1,'which download platform brings the best-performing videos') : '',
-      hasCat   ? anaCategory(ytVideos,'Genre Breakdown',color1)   : '',
-      hasTagData ? anaTagPerf(videos,'Tag Performance',color1)    : '',
-      hasTagData ? anaTitleWords(videos,metricField,'Title Keywords',color1) : '',
-      anaTitleLength(videos,metricField,'Title Length vs '+metricField,color1),
-    ].filter(Boolean).join('');
-    return `<div class="ana-inner-panel" data-ap="${id}" style="display:${id===activeTab?'':'none'}">
-      <div class="ana-grid">${cards}</div>
-    </div>`;
-  }
-
-  const panels = [
-    ytVideos.length ? platPanel('yt', ytVideos, 'views', '#ff6d00', '#ffa040', ytVideos.some(v=>(v.tags?.length||0)+(v.hashtags?.length||0)>0), ytVideos.some(v=>v.categoryId)) : '',
-    fbVideos.length ? platPanel('fb', fbVideos, 'views', '#1877f2', '#1565c0', false, false) : '',
-    dmVideos.length ? platPanel('dm', dmVideos, 'views', '#0066dc', '#0050a0', false, false) : '',
-  ].join('');
-
-  // ── Clickable overview cards (clicking selects that platform) ─────────
   const fetchedStr = _anaFetchedAt
     ? _anaFetchedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
     : '';
-  const overview = `<div class="ana-overview">
-    ${ytVideos.length ? anaOverview('yt','youtube.com','YouTube','#ff6d00',fmtNum(ytViews),'views',ytEng,'eng.rate',fmtNum(ytLikes),'likes',activeTab) : ''}
-    ${fbVideos.length ? anaOverview('fb','facebook.com','Facebook','#1877f2',fmtNum(fbViews),'views',fbEng,'eng.rate',fmtNum(fbLikes),'likes',activeTab) : ''}
-    ${dmVideos.length ? anaOverview('dm','dailymotion.com','Dailymotion','#0066dc',fmtNum(dmViews),'views',dmEng,'eng.rate',fmtNum(dmLikes),'likes',activeTab) : ''}
-    <div class="ana-overview-card ana-refresh-card" onclick="refreshAnalytics()" title="Refresh analytics">
-      <div style="font-size:1.4rem;margin-bottom:4px">\ud83d\udd04</div>
-      <div style="font-size:0.68rem;color:#555">${fetchedStr ? 'Updated '+fetchedStr : 'Refresh'}</div>
-    </div>
+
+  // Platform tiles
+  function platTile(plat, icon, name, color, workers, videos) {
+    const followKey  = {yt:'subscriberCount',fb:'fanCount',ig:'followerCount',dm:'followerCount'}[plat];
+    const followLabel= {yt:'subscribers',fb:'fans',ig:'followers',dm:'followers'}[plat];
+    const hasVids    = videos.length > 0;
+    const hasFollow  = workers.some(w=>(w[followKey]??-1)>=0);
+    if (!hasVids && !hasFollow) return '';
+
+    const isActive     = plat === _anaPlatform;
+    const goal         = GOALS[plat];
+    const totViews     = workers.reduce((s,w)=>s+(w.totalViews||0),0);
+    const totLikes     = workers.reduce((s,w)=>s+(w.totalLikes||0),0);
+    const totComs      = workers.reduce((s,w)=>s+(w.totalComments||0),0);
+    const avgViews     = hasVids ? Math.round(totViews/Math.max(1,videos.length)) : 0;
+    const engRate      = totViews>0 ? ((totLikes+totComs)/totViews*100).toFixed(1) : null;
+    const totFollowers = workers.reduce((s,w)=>{const v=w[followKey]??-1;return v>=0?s+v:s},0);
+    const goalPct      = hasFollow ? Math.min(100,Math.round(totFollowers/goal*100)) : null;
+    const tc = isActive ? color : '#666';
+
+    return `<div class="ana-plat-tile${isActive?' ana-plat-active':''}" data-plat="${plat}"
+        onclick="switchAnaPlatform('${plat}')"
+        style="border-top:3px solid ${isActive?color:'#1e1e3a'}">
+      <div style="display:flex;align-items:center;gap:7px;margin-bottom:8px">
+        <img src="${FAVICON}${icon}" width="15" height="15" style="border-radius:3px">
+        <span style="font-size:.85rem;font-weight:700;color:${tc}">${name}</span>
+        ${isActive?`<span style="font-size:.72rem;color:${color};margin-left:auto">\u25bc</span>`:''}
+      </div>
+      ${hasVids?`
+      <div style="font-size:2rem;font-weight:800;color:${isActive?color:'#bbb'};line-height:1;margin-bottom:2px">${fmtNum(totViews)}</div>
+      <div style="font-size:.72rem;color:#888;margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">total views</div>`:
+      `<div style="font-size:.78rem;color:#888;margin-bottom:10px">follower growth only</div>`}
+      ${goalPct!==null?`
+      <div style="background:#12122a;border-radius:4px;height:6px;overflow:hidden;margin-bottom:4px">
+        <div style="height:100%;width:${goalPct}%;background:${goalPct>=100?'#4caf50':color};border-radius:4px"></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:.7rem;color:#777;margin-bottom:8px">
+        <span style="color:${isActive?(goalPct>=100?'#4caf50':color):'#888'}">${fmtNum(totFollowers)} ${followLabel}</span>
+        <span>${goalPct}% of ${fmtNum(goal)}</span>
+      </div>`:''}
+      ${hasVids&&engRate?`
+      <div style="display:flex;border-top:1px solid #1a1a38;padding-top:8px">
+        <div style="flex:1;text-align:center">
+          <div style="font-size:.88rem;font-weight:700;color:${tc}">${fmtNum(totLikes)}</div>
+          <div style="font-size:.68rem;color:#888">likes</div>
+        </div>
+        <div style="flex:1;text-align:center;border-left:1px solid #1a1a38">
+          <div style="font-size:.88rem;font-weight:700;color:${tc}">${fmtNum(avgViews)}</div>
+          <div style="font-size:.68rem;color:#888">avg/vid</div>
+        </div>
+        <div style="flex:1;text-align:center;border-left:1px solid #1a1a38">
+          <div style="font-size:.88rem;font-weight:700;color:${tc}">${engRate}%</div>
+          <div style="font-size:.68rem;color:#888">eng</div>
+        </div>
+      </div>`:''}
+    </div>`;
+  }
+
+  const tilesHtml = [
+    platTile('yt','youtube.com',    'YouTube',    '#ff6d00', ytWorkers, ytVids),
+    platTile('fb','facebook.com',   'Facebook',   '#1877f2', fbWorkers, fbVids),
+    platTile('ig','instagram.com',  'Instagram',  '#e1306c', igWorkers, []),
+    platTile('dm','dailymotion.com','Dailymotion','#0066dc', dmWorkers, dmVids),
+  ].filter(Boolean).join('');
+
+  const refreshBtn = `<div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+    <button onclick="refreshAnalytics()" style="background:#1a1a38;border:1px solid #2a2a50;color:#aaa;font-size:.78rem;padding:4px 12px;border-radius:4px;cursor:pointer">
+      \u21bb Refresh${fetchedStr?' \u00b7 '+fetchedStr:''}
+    </button>
   </div>`;
 
-  container.innerHTML = overview + panels;
+  container.innerHTML = refreshBtn
+    + `<div style="display:flex;gap:10px;margin-bottom:0">${tilesHtml}</div>`
+    + `<div id="ana-plat-detail" style="background:#0d0d22;border:1px solid #1e1e3a;border-top:none;border-radius:0 0 10px 10px;padding:20px">
+        ${buildPlatDetail(_anaPlatform,data)}
+       </div>`;
 
   } catch(err) {
-    container.innerHTML = '<div class="live-empty" style="color:#ef5350">Render error: ' + err.message + '</div>';
+    container.innerHTML = '<div class="live-empty" style="color:#ef5350">Render error: '+err.message+'</div>';
   }
 }
 
-function anaOverview(id, domain, name, color, v1, l1, v2, l2, v3, l3, activeTab) {
-  const isActive = id === activeTab;
-  return `<div class="ana-overview-card${isActive?' ana-ov-active':''}"
-      style="border-top:3px solid ${color};cursor:pointer"
-      onclick="switchAnaTab('${id}')">
-    <div class="ana-ov-name"><img src="${FAVICON}${domain}" width="13" height="13" style="border-radius:3px"> ${name}</div>
-    <div class="ana-ov-stats">
-      <div class="ana-ov-stat"><b style="color:${color}">${v1}</b><span>${l1}</span></div>
-      <div class="ana-ov-stat"><b>${v2}</b><span>${l2}</span></div>
-      <div class="ana-ov-stat"><b>${v3}</b><span>${l3}</span></div>
-    </div>
-    ${isActive ? `<div style="font-size:.6rem;color:${color};margin-top:6px;font-weight:700">▼ showing details</div>` : ''}
-  </div>`;
+function switchAnaPlatform(plat) {
+  _anaPlatform = plat;
+  renderAnaTab(_anaTab);
 }
 
-function anaHourChart(videos, timeField, metricField, title, color, subtitle) {
-  const buckets = Array(24).fill(0).map(()=>({sum:0,n:0}));
-  videos.forEach(v => {
-    if (!v[timeField]) return;
-    const h = new Date(v[timeField]).getHours();
-    buckets[h].sum += (v[metricField]||0); buckets[h].n++;
-  });
-  const avgs = buckets.map(b => b.n>0 ? Math.round(b.sum/b.n) : 0);
-  const maxA = Math.max(1,...avgs);
-  const best = avgs.reduce((bi,v,i) => v>avgs[bi]?i:bi, 0);
-  const bars = avgs.map((avg,h) => {
-    const px  = Math.max(1, Math.round(avg/maxA*54));
-    const hot = h===best && avg>0;
-    const col = hot ? color : avg>0 ? color+'44' : '#1a1a38';
-    const lbl = h%6===0 ? h+'h' : '';
-    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0" title="${h}:00 · ${fmtNum(avg)} avg · ${buckets[h].n} videos">
-      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
-        <div style="width:100%;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+function buildPlatDetail(plat, data) {
+  const PMETA = {
+    yt:{workers:data.youtube||[],    color:'#ff6d00',icon:'youtube.com',    followKey:'subscriberCount',followLabel:'subscribers',goal:1000, goalLbl:'YouTube Monetisation'},
+    fb:{workers:data.facebook||[],   color:'#1877f2',icon:'facebook.com',   followKey:'fanCount',       followLabel:'page fans',   goal:10000,goalLbl:'In-stream Ads'},
+    ig:{workers:data.instagram||[],  color:'#e1306c',icon:'instagram.com',  followKey:'followerCount',  followLabel:'followers',   goal:10000,goalLbl:'Creator Milestone'},
+    dm:{workers:data.dailymotion||[],color:'#0066dc',icon:'dailymotion.com',followKey:'followerCount',  followLabel:'followers',   goal:1000, goalLbl:'Dailymotion Monetisation'},
+  };
+  const {workers,color,icon,followKey,followLabel,goal,goalLbl} = PMETA[plat]||PMETA.yt;
+
+  const totViews    = workers.reduce((s,w)=>s+(w.totalViews||0),0);
+  const totLikes    = workers.reduce((s,w)=>s+(w.totalLikes||0),0);
+  const totComs     = workers.reduce((s,w)=>s+(w.totalComments||0),0);
+  const allVids     = workers.flatMap(w=>w.videos||[]);
+  const avgViews    = allVids.length ? Math.round(totViews/allVids.length) : 0;
+  const engRate     = totViews>0 ? ((totLikes+totComs)/totViews*100).toFixed(2)+'%' : '\u2014';
+  const maxWV       = Math.max(1,...workers.map(w=>w.totalViews||0));
+  const hasFollowers= workers.some(w=>(w[followKey]??-1)>=0);
+  const hasVids     = allVids.length>0;
+
+  // Goal progress section
+  const goalRows = workers.map((w,wi) => {
+    const fval = w[followKey] ?? -1;
+    const col  = WORKER_COLORS[wi % WORKER_COLORS.length];
+    if (fval < 0) return `<div class="ana-sub-row">
+      <span class="ana-sub-name" style="color:${col}">${esc(w.username||w.workerName)}</span>
+      <span style="font-size:.78rem;color:#888;margin-left:8px">count unavailable</span>
+    </div>`;
+    const pct  = Math.min(100,Math.round(fval/goal*100));
+    const need = Math.max(0,goal-fval);
+    const oldestTs = (w.videos||[]).filter(v=>v.at).map(v=>new Date(v.at).getTime()).sort((a,b)=>a-b)[0];
+    const ageDays  = oldestTs ? Math.max(1,(Date.now()-oldestTs)/86400000) : null;
+    const spd      = ageDays && fval>0 ? (fval/ageDays).toFixed(1) : null;
+    const eta      = spd && need>0 ? Math.ceil(need/+spd) : null;
+    const barCol   = pct>=100 ? '#4caf50' : col;
+    const uname    = w.username ? `<span style="font-size:.75rem;color:#888;margin-left:6px">@${esc(w.username)}</span>` : '';
+    return `<div class="ana-sub-row">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+        <span><span class="ana-sub-name" style="color:${col}">${esc(w.workerName)}</span>${uname}</span>
+        <span style="font-size:.9rem;font-weight:800;color:${pct>=100?'#4caf50':col}">${fmtNum(fval)}<span style="font-size:.75rem;color:#888;font-weight:400"> / ${fmtNum(goal)}</span></span>
       </div>
-      <div style="font-size:.46rem;color:${hot?color:'#2a2a50'};margin-top:2px">${lbl}</div>
-    </div>`;
-  }).join('');
-  const bestFmt = avgs[best]>0 ? `${best}:00 – ${(best+1)%24}:00` : 'not enough data';
-  return `<div class="ana-card">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="display:flex;align-items:flex-end;gap:1px;margin:10px 0 4px">${bars}</div>
-    <div class="ana-insight">Optimal window → <b style="color:${color}">${bestFmt}</b></div>
-  </div>`;
-}
-
-function anaDowChart(videos, timeField, metricField, title, color, subtitle) {
-  const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const buckets = Array(7).fill(0).map(()=>({sum:0,n:0}));
-  videos.forEach(v => {
-    if (!v[timeField]) return;
-    const d = new Date(v[timeField]).getDay();
-    buckets[d].sum += (v[metricField]||0); buckets[d].n++;
-  });
-  const avgs = buckets.map(b => b.n>0 ? Math.round(b.sum/b.n) : 0);
-  const maxA = Math.max(1,...avgs);
-  const best = avgs.reduce((bi,v,i) => v>avgs[bi]?i:bi, 0);
-  const bars = avgs.map((avg,d) => {
-    const px  = Math.max(1, Math.round(avg/maxA*54));
-    const hot = d===best && avg>0;
-    const col = hot ? color : avg>0 ? color+'44' : '#1a1a38';
-    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1" title="${DAYS[d]}: ${fmtNum(avg)} avg · ${buckets[d].n} videos">
-      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
-        <div style="width:70%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+      <div style="background:#12122a;border-radius:6px;height:9px;overflow:hidden;margin-bottom:4px">
+        <div style="height:100%;width:${pct}%;background:${barCol};border-radius:6px"></div>
       </div>
-      <div style="font-size:.56rem;color:${hot?color:'#444'};margin-top:2px">${DAYS[d]}</div>
+      <div style="display:flex;justify-content:space-between;font-size:.75rem;color:#888">
+        <span>${pct}% \u2014 goal: ${fmtNum(goal)} ${followLabel} (${goalLbl})</span>
+        <span>${eta?'~'+eta+'d at '+spd+'/day':pct>=100?'Goal reached!':need+' to go'}</span>
+      </div>
     </div>`;
   }).join('');
-  return `<div class="ana-card">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="display:flex;align-items:flex-end;gap:2px;margin:10px 0 4px">${bars}</div>
-    <div class="ana-insight">Best day → <b style="color:${color}">${avgs[best]>0?DAYS[best]:'not enough data'}</b></div>
-  </div>`;
-}
 
-function anaVelocity(videos, metricField, title, color, subtitle) {
-  const now = Date.now();
-  const ranked = videos
-    .filter(v => v.at && (v[metricField]||0)>0)
-    .map(v => {
-      const ageDays = Math.max(0.5, (now - new Date(v.at).getTime())/86400000);
-      return {...v, velocity: Math.round((v[metricField]||0)/ageDays), ageDays: Math.round(ageDays)};
-    })
-    .sort((a,b) => b.velocity - a.velocity)
-    .slice(0, 8);
-  if (!ranked.length) return '';
-  const maxV = Math.max(1, ranked[0].velocity);
-  const rows = ranked.map((v,i) => {
-    const pct = Math.round(v.velocity/maxV*100);
-    const lbl = (v.title||v.id||'').substring(0,22);
-    const col = i===0 ? color : color+'55';
-    return `<div class="ana-row">
-      <div class="ana-label" style="width:100px;color:${i===0?color:'#666'}" title="${esc(v.title||v.id)}">${esc(lbl)}</div>
-      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
-      <div class="ana-val" style="width:56px;color:${i===0?color:'#555'}">${fmtNum(v.velocity)}/d</div>
-      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">${v.ageDays}d</div>
+  const goalSection = `<div style="background:#111122;border-radius:8px;padding:14px 18px;margin-bottom:20px">
+    <div style="font-size:.8rem;font-weight:700;color:#999;letter-spacing:.06em;margin-bottom:12px">GOAL \u2014 ${fmtNum(goal)} ${followLabel.toUpperCase()} (${goalLbl.toUpperCase()})</div>
+    ${goalRows||'<div style="color:#888;font-size:.8rem">No data</div>'}
+  </div>`;
+
+  if (!hasVids) return goalSection
+    + `<div style="color:#888;font-size:.82rem;text-align:center;padding:20px 0">No video analytics for this platform</div>`;
+
+  // Stats bar
+  const statCells = [
+    {v:fmtNum(totViews),   l:'Total Views',  c:color},
+    {v:fmtNum(totLikes),   l:'Total Likes',  c:'#ccc'},
+    {v:fmtNum(totComs),    l:'Comments',     c:'#aaa'},
+    {v:fmtNum(avgViews),   l:'Avg/Video',    c:color},
+    {v:engRate,            l:'Eng Rate',      c:'#ccc'},
+    {v:String(allVids.length),l:'Videos',    c:'#aaa'},
+  ];
+  const statsHtml = `<div style="display:flex;flex-wrap:wrap;background:#111122;border-radius:8px;overflow:hidden;margin-bottom:20px">
+    ${statCells.map((s,i)=>`<div style="flex:1;min-width:80px;padding:13px 15px${i<statCells.length-1?';border-right:1px solid #1a1a38':''}">
+      <div style="font-size:1.45rem;font-weight:800;color:${s.c};line-height:1;margin-bottom:3px">${s.v}</div>
+      <div style="font-size:.72rem;color:#888;text-transform:uppercase;letter-spacing:.05em">${s.l}</div>
+    </div>`).join('')}
+  </div>`;
+
+  // Top 5 videos
+  const top5 = [...allVids].sort((a,b)=>(b.views||0)-(a.views||0)).slice(0,5);
+  const maxV = Math.max(1,...top5.map(v=>v.views||0));
+  const top5html = top5.map((v,i) => {
+    const pct = Math.round((v.views||0)/maxV*100);
+    const thumb = v.thumb
+      ? `<a href="${v.url||'#'}" target="_blank" style="flex-shrink:0"><img src="${v.thumb}" style="width:90px;height:51px;object-fit:cover;border-radius:5px;display:block"></a>`
+      : `<a href="${v.url||'#'}" target="_blank" style="flex-shrink:0"><div style="width:90px;height:51px;background:#1a1a38;border-radius:5px;display:flex;align-items:center;justify-content:center"><img src="${FAVICON}${icon}" width="20" height="20" style="opacity:.3"></div></a>`;
+    return `<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #0f0f20">
+      <div style="font-size:.85rem;font-weight:800;color:#555;width:18px;flex-shrink:0;text-align:right;padding-top:6px">${i+1}</div>
+      ${thumb}
+      <div style="flex:1;min-width:0">
+        <div style="font-size:.82rem;color:#eee;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-bottom:5px" title="${esc(v.title||v.id)}">${esc((v.title||v.id||'').substring(0,52))}</div>
+        <div style="display:flex;gap:14px;font-size:.75rem;margin-bottom:5px">
+          <span style="color:${color};font-weight:700">${fmtNum(v.views||0)} views</span>
+          <span style="color:#aaa">${fmtNum(v.likes||0)} likes</span>
+          ${(v.comments||0)>0?`<span style="color:#888">${fmtNum(v.comments)} comments</span>`:''}
+        </div>
+        <div style="background:#0a0a1a;border-radius:2px;height:3px;overflow:hidden">
+          <div style="height:100%;width:${pct}%;background:${color}"></div>
+        </div>
+      </div>
     </div>`;
   }).join('');
-  return `<div class="ana-card ana-card-wide">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="margin-top:10px">${rows}</div>
-    <div class="ana-insight">Top performer → <b style="color:${color}">${fmtNum(ranked[0].velocity)} ${metricField}/day</b></div>
-  </div>`;
-}
 
-function anaEngRate(videos, denomField, title, color, subtitle) {
-  const ranked = videos
-    .filter(v => (v[denomField]||0)>0)
-    .map(v => {
-      const eng = (v.likes||0)+(v.comments||0);
-      return {...v, engRate: eng/(v[denomField]||1)*100};
-    })
-    .sort((a,b)=>b.engRate-a.engRate)
-    .slice(0,8);
-  if (!ranked.length) return '';
-  const maxR = Math.max(0.01, ranked[0].engRate);
-  const rows = ranked.map((v,i) => {
-    const pct = Math.round(v.engRate/maxR*100);
-    const lbl = (v.title||v.id||'').substring(0,22);
-    const col = i===0?color:color+'55';
-    return `<div class="ana-row">
-      <div class="ana-label" style="width:100px;color:${i===0?color:'#666'}" title="${esc(v.title||v.id)}">${esc(lbl)}</div>
-      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
-      <div class="ana-val" style="width:44px;color:${i===0?color:'#555'}">${v.engRate.toFixed(2)}%</div>
-      <div style="font-size:.55rem;color:#444;flex-shrink:0;width:38px">${fmtNum(v[denomField])} ${denomField.substring(0,4)}</div>
+  // Per-channel breakdown
+  const channelRows = workers.map((w,wi) => {
+    const col  = WORKER_COLORS[wi % WORKER_COLORS.length];
+    const pct  = Math.round((w.totalViews||0)/maxWV*100);
+    const fval = w[followKey]??-1;
+    const badge= fval>=0
+      ? `<span style="background:#1a1a38;border-radius:3px;padding:1px 5px;color:${col};font-size:.72rem">${fmtNum(fval)} ${followLabel}</span>`
+      : '';
+    return `<div style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+        <span style="font-size:.82rem;font-weight:700;color:${col}">${esc(w.workerName)}</span>
+        ${badge}
+        <span style="margin-left:auto;font-size:.75rem;color:#aaa">${fmtNum(w.totalViews||0)} views</span>
+      </div>
+      <div style="background:#0a0a1a;border-radius:4px;height:8px;overflow:hidden;margin-bottom:4px">
+        <div style="height:100%;width:${pct}%;background:${col};border-radius:4px"></div>
+      </div>
+      <div style="display:flex;gap:12px;font-size:.75rem;color:#888">
+        <span>${fmtNum(w.totalLikes||0)} likes</span>
+        ${(w.totalComments||0)>0?`<span>${fmtNum(w.totalComments)} comments</span>`:''}
+        <span>${(w.videos||[]).length} videos tracked</span>
+      </div>
     </div>`;
   }).join('');
-  return `<div class="ana-card ana-card-wide">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="margin-top:10px">${rows}</div>
-  </div>`;
-}
 
-function anaTagPerf(videos, title, color) {
+  // Hashtag performance
   const tagMap = {};
-  videos.forEach(v => {
-    const metric = v.views||v.plays||0;
-    const tags = [...(v.tags||[]), ...(v.hashtags||'').match(/#?\\w{2,}/g)||[]];
+  allVids.forEach(v => {
+    const metric = v.views||0;
+    const rawTags = [
+      ...(Array.isArray(v.tags)?v.tags:[]),
+      ...((v.hashtags||'').split(/[\s,]+/).filter(t=>t.startsWith('#')).map(t=>t.slice(1))),
+    ];
     const seen = new Set();
-    tags.forEach(t => {
-      const k = t.replace(/^#/,'').toLowerCase();
-      if (k.length<3||seen.has(k)) return; seen.add(k);
+    rawTags.forEach(t => {
+      const k = String(t).replace(/^#/,'').trim().toLowerCase();
+      if (k.length<2||seen.has(k)) return; seen.add(k);
       if (!tagMap[k]) tagMap[k]={sum:0,n:0};
       tagMap[k].sum+=metric; tagMap[k].n++;
     });
   });
-  const ranked = Object.entries(tagMap)
+  const topTags = Object.entries(tagMap)
     .filter(([,v])=>v.n>=1)
     .map(([k,v])=>({tag:k,avg:Math.round(v.sum/v.n),count:v.n}))
-    .sort((a,b)=>b.avg-a.avg)
-    .slice(0,12);
-  if (!ranked.length) return '';
-  const maxA = Math.max(1,ranked[0].avg);
-  const rows = ranked.map((t,i) => {
-    const pct = Math.round(t.avg/maxA*100);
-    const col = i===0?color:i<3?color+'88':'#2a2a5a';
-    return `<div class="ana-row">
-      <div class="ana-label" style="width:86px;color:${i===0?color:i<3?color+'cc':'#555'}">#${t.tag}</div>
-      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
-      <div class="ana-val" style="width:40px;color:${i===0?color:'#555'}">${fmtNum(t.avg)}</div>
-      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">×${t.count}</div>
-    </div>`;
-  }).join('');
-  return `<div class="ana-card ana-card-wide">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">avg views of videos using each tag — top tag → <b style="color:${color}">#${ranked[0]?.tag||'—'}</b></div>
-    <div style="margin-top:10px">${rows}</div>
-  </div>`;
-}
-
-function anaCategory(videos, title, color) {
-  const CATS = {'1':'Film/Anim','2':'Autos','10':'Music','15':'Pets','17':'Sports',
-    '20':'Gaming','22':'People/Blogs','23':'Comedy','24':'Entertainment',
-    '25':'News','26':'How-to','27':'Education','28':'Science','29':'Nonprofit'};
-  const catMap = {};
-  videos.forEach(v => {
-    const cat = CATS[v.categoryId]||v.categoryId||'Unknown';
-    if (!catMap[cat]) catMap[cat]={sum:0,n:0};
-    catMap[cat].sum+=(v.views||0); catMap[cat].n++;
-  });
-  const ranked = Object.entries(catMap)
-    .map(([k,v])=>({cat:k,avg:Math.round(v.sum/v.n),count:v.n}))
-    .sort((a,b)=>b.avg-a.avg);
-  if (!ranked.length) return '';
-  const maxA = Math.max(1,ranked[0].avg);
-  const rows = ranked.map((t,i) => {
-    const pct = Math.round(t.avg/maxA*100);
-    const col = i===0?color:color+'55';
-    return `<div class="ana-row">
-      <div class="ana-label" style="width:90px;color:${i===0?color:'#666'}">${t.cat}</div>
-      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
-      <div class="ana-val" style="width:40px;color:${i===0?color:'#555'}">${fmtNum(t.avg)}</div>
-      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:22px">×${t.count}</div>
-    </div>`;
-  }).join('');
-  return `<div class="ana-card ana-card-wide">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">avg views by YouTube category — best genre → <b style="color:${color}">${ranked[0]?.cat||'—'}</b></div>
-    <div style="margin-top:10px">${rows}</div>
-  </div>`;
-}
-
-function anaWeeklyTrend(videos, timeField, metricField, title, color, subtitle) {
-  const weekMap = {};
-  videos.forEach(v => {
-    if (!v[timeField]) return;
-    const d = new Date(v[timeField]);
-    const wk = d.getFullYear()+'-W'+String(Math.ceil(((d-new Date(d.getFullYear(),0,1))/86400000+1)/7)).padStart(2,'0');
-    if (!weekMap[wk]) weekMap[wk]={sum:0,n:0};
-    weekMap[wk].sum+=(v[metricField]||0); weekMap[wk].n++;
-  });
-  const weeks = Object.keys(weekMap).sort().slice(-10);
-  if (weeks.length<2) return '';
-  const avgs = weeks.map(w=>Math.round(weekMap[w].sum/weekMap[w].n));
-  const maxA = Math.max(1,...avgs);
-  const trend = avgs.length>=2 ? avgs[avgs.length-1]-avgs[avgs.length-2] : 0;
-  const bars = weeks.map((wk,i) => {
-    const avg = avgs[i];
-    const px = Math.max(1,Math.round(avg/maxA*54));
-    const isLast = i===avgs.length-1;
-    const col = isLast?color:color+'44';
-    const lbl = wk.split('-W')[1];
-    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0" title="${wk}: ${fmtNum(avg)} avg · ${weekMap[wk].n} videos">
-      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
-        <div style="width:80%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
+    .sort((a,b)=>b.avg-a.avg).slice(0,12);
+  const maxTA = Math.max(1,...topTags.map(t=>t.avg));
+  const tagRows = topTags.map((t,i)=>{
+    const pct = Math.round(t.avg/maxTA*100);
+    const col = i===0?color:i<3?color+'bb':'#2a2a5a';
+    const tc  = i===0?color:i<3?color+'cc':'#666';
+    return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+      <div style="font-size:.75rem;color:${tc};width:100px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex-shrink:0">#${t.tag}</div>
+      <div style="flex:1;background:#0a0a1a;border-radius:2px;height:6px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:${col};border-radius:2px"></div>
       </div>
-      <div style="font-size:.5rem;color:${isLast?color:'#2a2a50'};margin-top:2px">W${lbl}</div>
+      <div style="font-size:.75rem;color:${tc};font-weight:700;flex-shrink:0;width:40px;text-align:right">${fmtNum(t.avg)}</div>
+      <div style="font-size:.7rem;color:#777;flex-shrink:0;width:22px">\u00d7${t.count}</div>
     </div>`;
   }).join('');
-  const trendStr = trend>0 ? `▲ +${fmtNum(trend)} vs last week` : trend<0 ? `▼ ${fmtNum(Math.abs(trend))} vs last week` : '→ flat';
-  const trendCol = trend>0?'#4caf50':trend<0?'#ef5350':'#888';
-  return `<div class="ana-card">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="display:flex;align-items:flex-end;gap:2px;margin:10px 0 4px">${bars}</div>
-    <div class="ana-insight">Momentum → <b style="color:${trendCol}">${trendStr}</b></div>
-  </div>`;
-}
-
-// Title keyword frequency — which words appear most in top-half performers?
-function anaTitleWords(videos, metricField, title, color) {
-  if (!videos.length) return '';
-  const STOPWORDS = new Set(['the','a','an','and','or','of','to','in','is','it','on','for','with','this','that','at','by','from','are','was','be','as','but','not','what','how','my','your','our','you','its','we','i','he','she','they','when','will','get','all','can','do','has','have','had','his','her','their','just','like','so','up','out','one','if','me','new','most','than','now','very','been','more','no','about','which','into','some','would','there','after','also','who']);
-  const med = videos.map(v=>v[metricField]||0).sort((a,b)=>a-b);
-  const midVal = med[Math.floor(med.length/2)]||0;
-  const topVideos = videos.filter(v=>(v[metricField]||0)>=midVal);
-  const botVideos = videos.filter(v=>(v[metricField]||0)<midVal);
-
-  function wordFreq(vids) {
-    const freq = {};
-    vids.forEach(v => {
-      (v.title||'').toLowerCase().replace(/[^a-z0-9 ]/g,'').split(/ +/).forEach(w => {
-        if (w.length>2 && !STOPWORDS.has(w)) freq[w]=(freq[w]||0)+1;
-      });
-    });
-    return freq;
-  }
-  const topF = wordFreq(topVideos);
-  const botF = wordFreq(botVideos);
-
-  // Score = appears in top × 2, penalise if appears in bottom too
-  const words = Object.keys(topF).map(w => ({
-    w, top: topF[w], bot: botF[w]||0,
-    score: (topF[w]||0)*2 - (botF[w]||0)
-  })).filter(x=>x.top>0).sort((a,b)=>b.score-a.score).slice(0,12);
-
-  if (!words.length) return '';
-  const maxS = Math.max(1, words[0].score);
-  const rows = words.map((x,i) => {
-    const pct = Math.max(2, Math.round(x.score/maxS*100));
-    const col = i===0?color:i<4?color+'99':'#2a2a5a';
-    return `<div class="ana-row">
-      <div class="ana-label" style="width:80px;color:${i<3?color:'#666'}">${x.w}</div>
-      <div class="ana-bar-track"><div class="ana-bar-fill" style="width:${pct}%;background:${col}"></div></div>
-      <div class="ana-val" style="width:28px;color:${i<3?color:'#555'}">×${x.top}</div>
-      <div style="font-size:.55rem;color:#333;flex-shrink:0;width:30px">bot×${x.bot}</div>
+  const hashSection = topTags.length<2?'':
+    `<div style="margin-top:24px;padding-top:20px;border-top:1px solid #1a1a38">
+      <div style="font-size:.8rem;font-weight:700;color:#999;letter-spacing:.06em;margin-bottom:12px">HASHTAG PERFORMANCE \u2014 avg views per tag</div>
+      <div style="columns:2;column-gap:20px">${tagRows}</div>
+      <div style="font-size:.75rem;color:#888;margin-top:8px">Best: <b style="color:${color}">#${topTags[0].tag}</b> (${fmtNum(topTags[0].avg)} avg views)</div>
     </div>`;
-  }).join('');
-  return `<div class="ana-card ana-card-wide">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">words overrepresented in top-half performers — bot× shows how often in low performers</div>
-    <div style="margin-top:10px">${rows}</div>
-    <div class="ana-insight">Power word → <b style="color:${color}">${words[0]?.w||'—'}</b></div>
-  </div>`;
-}
 
-// Title length vs metric — do short or long titles win?
-function anaTitleLength(videos, metricField, title, color) {
-  const buckets = [
-    {label:'0–30',  min:0,  max:30},
-    {label:'31–50', min:31, max:50},
-    {label:'51–70', min:51, max:70},
-    {label:'71–100',min:71, max:100},
-    {label:'100+',  min:101,max:9999},
-  ].map(b => {
-    const grp = videos.filter(v=>{const l=(v.title||'').length; return l>=b.min&&l<=b.max;});
-    const avg = grp.length ? Math.round(grp.reduce((s,v)=>s+(v[metricField]||0),0)/grp.length) : 0;
-    return {...b, avg, count:grp.length};
-  }).filter(b=>b.count>0);
-  if (buckets.length<2) return '';
-  const maxA = Math.max(1,...buckets.map(b=>b.avg));
-  const best = buckets.reduce((bi,b,i)=>b.avg>buckets[bi].avg?i:bi,0);
-  const bars = buckets.map((b,i) => {
-    const px = Math.max(1,Math.round(b.avg/maxA*54));
-    const hot = i===best;
-    const col = hot?color:color+'44';
-    return `<div style="display:flex;flex-direction:column;align-items:center;flex:1" title="${b.label} chars: ${fmtNum(b.avg)} avg · ${b.count} videos">
-      <div style="height:54px;display:flex;align-items:flex-end;width:100%">
-        <div style="width:70%;margin:0 auto;height:${px}px;background:${col};border-radius:2px 2px 0 0"></div>
-      </div>
-      <div style="font-size:.5rem;color:${hot?color:'#444'};margin-top:2px;text-align:center">${b.label}</div>
-    </div>`;
-  }).join('');
-  return `<div class="ana-card">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">avg ${metricField} grouped by title character length</div>
-    <div style="display:flex;align-items:flex-end;gap:3px;margin:10px 0 4px">${bars}</div>
-    <div class="ana-insight">Sweet spot \u2192 <b style="color:${color}">${buckets[best]?.label} chars</b> (${fmtNum(buckets[best]?.avg)} avg)</div>
-  </div>`;
-}
+  const _c1 = svgCumulativeViews(allVids, color), _c2 = svgDateVsViews(allVids, color);
+  const chartsHtml = (_c1||_c2 ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:20px 0 14px">${_c1}${_c2}</div>` : '');
 
-function anaSourcePerf(videos, metricField, title, color, subtitle) {
-  const SRC_COLORS = {reddit:'#ff6314',bluesky:'#0085ff',dailymotion:'#0066dc',twitch:'#9146ff'};
-  const SRC_LABELS = {reddit:'Reddit',bluesky:'Bluesky',dailymotion:'Dailymotion',twitch:'Twitch'};
-  const srcs = ['reddit','bluesky','dailymotion','twitch'];
-  const buckets = srcs.map(src => {
-    const grp = videos.filter(v => v.source === src);
-    if (!grp.length) return null;
-    const avg  = Math.round(grp.reduce((s,v) => s+(v[metricField]||0), 0) / grp.length);
-    const best = grp.reduce((b,v) => (v[metricField]||0) > (b[metricField]||0) ? v : b, grp[0]);
-    return {src, label: SRC_LABELS[src], color: SRC_COLORS[src], avg, count: grp.length, best};
-  }).filter(Boolean);
-  if (buckets.length < 2) return '';
-  const maxAvg = Math.max(1, ...buckets.map(b => b.avg));
-  const winner = buckets.reduce((a,b) => b.avg > a.avg ? b : a, buckets[0]);
-  const rows = buckets.map(b => {
-    const pct = Math.round(b.avg / maxAvg * 100);
-    return `<div style="margin-bottom:10px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
-        <span style="font-size:.72rem;color:${b.color};font-weight:700">${b.label}</span>
-        <span style="font-size:.68rem;color:#888">${fmtNum(b.avg)} avg ${metricField} &middot; ${b.count} video${b.count>1?'s':''}</span>
-      </div>
-      <div style="background:#12122a;border-radius:4px;height:8px;overflow:hidden">
-        <div style="height:100%;width:${pct}%;background:${b.color};border-radius:4px;transition:width .5s"></div>
-      </div>
-      ${b.best?.title ? `<div style="font-size:.6rem;color:#555;margin-top:3px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${b.best.title}">Best: ${b.best.title.substring(0,60)}</div>` : ''}
-    </div>`;
-  }).join('');
-  return `<div class="ana-card">
-    <div class="ana-card-title">${title}</div>
-    <div class="ana-card-sub">${subtitle}</div>
-    <div style="margin-top:12px">${rows}</div>
-    <div class="ana-insight">Best source: <b style="color:${winner.color}">${winner.label}</b> (${fmtNum(winner.avg)} avg ${metricField})</div>
-  </div>`;
+  return goalSection + statsHtml + chartsHtml
+    + `<div style="display:grid;grid-template-columns:3fr 2fr;gap:28px">
+        <div>
+          <div style="font-size:.8rem;font-weight:700;color:#999;letter-spacing:.06em;margin-bottom:2px">TOP VIDEOS (${allVids.length} tracked)</div>
+          ${top5html||'<div style="color:#888;font-size:.8rem;padding:16px 0">No video data</div>'}
+        </div>
+        <div>
+          <div style="font-size:.8rem;font-weight:700;color:#999;letter-spacing:.06em;margin-bottom:12px">PER CHANNEL</div>
+          ${channelRows||'<div style="color:#888;font-size:.8rem">No channel data</div>'}
+        </div>
+       </div>${hashSection}`;
 }
 
 """;

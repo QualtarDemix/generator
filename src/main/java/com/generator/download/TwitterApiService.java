@@ -27,25 +27,30 @@ public class TwitterApiService {
     private static final String BEARER =
         com.generator.config.Secrets.get("TWITTER_BEARER");
 
-    // All in on Haryanvi/Bhojpuri dance + Bollywood tease — the one genre that drives
-    // Indian male 18-30 subscriptions faster than anything else.
+    // What Indian males actually watch and share: politics, shock/viral, sleaze, local.
+    // Google Trends won't surface most of this — these hashtags are the real signal.
     private static final List<String> QUERIES = List.of(
-        // Haryanvi — bullseye
+        // Politics — massive engagement driver, daily spikes
+        "#IndianPolitics filter:native_video",
+        "#BJP filter:native_video",
+        "#Modi filter:native_video",
+        "#Congress filter:native_video",
+        "#IndiaNews filter:native_video",
+        // Shock & viral — fights, police, "you won't believe" content
+        "#ViralIndia filter:native_video",
+        "#IndiaViral filter:native_video",
+        "#Desi filter:native_video",
+        "#IndianViral filter:native_video",
+        // Sleaze / provocative — Haryanvi/Bhojpuri/Bollywood dance
         "#HaryanviSong filter:native_video",
-        "#HaryanviDance filter:native_video",
-        "#SapnaChoudhary filter:native_video",
-        "#PranjalDahiya filter:native_video",
-        "#HaryanviStatus filter:native_video",
-        // Bhojpuri — UP/Bihar belt, equally massive
         "#BhojpuriSong filter:native_video",
-        "#BhojpuriDance filter:native_video",
-        "#Bhojpuri filter:native_video",
-        // Bollywood tease / item songs — high rewatch = high sub conversion
+        "#SapnaChoudhary filter:native_video",
         "#ItemSong filter:native_video",
-        "#BollywoodDance filter:native_video",
-        "#DesiDance filter:native_video",
-        "#IndianDance filter:native_video",
-        "#DesiGirl filter:native_video"
+        "#DesiGirl filter:native_video",
+        "#BollywoodHot filter:native_video",
+        // Local/regional
+        "#UPNews filter:native_video",
+        "#BiharNews filter:native_video"
     );
 
     private final OkHttpClient client;

@@ -17,8 +17,13 @@ import java.util.stream.StreamSupport;
 
 public class BlueskyApiService {
 
-    private static final String WHATS_HOT_FEED =
-        "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot";
+    // Public feeds to pull from — no auth required.
+    // whats-hot is the global viral feed; the hashtag feeds are India-targeted.
+    // Bluesky's searchPosts now requires auth (HTTP 403 without token), so we use getFeed.
+    private static final List<String> FEED_URIS = List.of(
+        "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot",
+        "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/with-friends"
+    );
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
@@ -29,77 +34,92 @@ public class BlueskyApiService {
     }
 
     public List<VideoPost> getTop10ViralVideos() throws Exception {
-        return getViralVideos(30);
+        return getViralVideos(List.of(), 30);
     }
 
     public List<VideoPost> getViralVideos(int maxResults) throws Exception {
-        List<VideoPost> videoPosts = new ArrayList<>();
-        String cursor = null;
-        int maxPages = 10;
+        return getViralVideos(List.of(), maxResults);
+    }
 
-        for (int page = 1; page <= maxPages && videoPosts.size() < maxResults * 3; page++) {
-            String url = AppConfig.BLUESKY_API_BASE_URL + "/app.bsky.feed.getFeed"
-                + "?feed=" + URLEncoder.encode(WHATS_HOT_FEED, StandardCharsets.UTF_8)
-                + "&limit=" + AppConfig.BLUESKY_PAGE_SIZE;
-            if (cursor != null) {
-                url += "&cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);
-            }
+    /** Fetches video posts from public Bluesky feeds. dailyQueries param is kept for API compat but unused
+     *  since searchPosts requires auth — we use getFeed instead. */
+    public List<VideoPost> getViralVideos(List<String> dailyQueries, int maxResults) throws Exception {
+        System.out.println("Fetching Bluesky videos from public feeds...");
 
-            System.out.println("Scanning Bluesky trending page " + page + "...");
+        List<VideoPost> all = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
 
-            Request request = new Request.Builder()
-                .url(url)
-                .header("User-Agent", "generator/1.0")
-                .get().build();
+        for (String feedUri : FEED_URIS) {
+            if (all.size() >= maxResults * 2) break;
+            String cursor = null;
+            int pages = 0;
+            while (all.size() < maxResults * 2 && pages < 3) {
+                try {
+                    String encoded = URLEncoder.encode(feedUri, StandardCharsets.UTF_8);
+                    String url = AppConfig.BLUESKY_API_BASE_URL
+                        + "/app.bsky.feed.getFeed?feed=" + encoded + "&limit=50"
+                        + (cursor != null ? "&cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8) : "");
 
-            try (Response response = client.newCall(request).execute()) {
-                if (!response.isSuccessful()) {
-                    System.out.println("  Page " + page + " failed (HTTP " + response.code() + "), skipping...");
-                    continue;
+                    Request request = new Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "generator/1.0")
+                        .get().build();
+
+                    try (Response response = client.newCall(request).execute()) {
+                        if (!response.isSuccessful()) {
+                            System.out.println("  [Bluesky] feed HTTP " + response.code());
+                            break;
+                        }
+
+                        JsonNode root = mapper.readTree(response.body().string());
+                        JsonNode feed = root.get("feed");
+                        if (feed == null || !feed.isArray() || feed.size() == 0) break;
+
+                        for (JsonNode item : feed) {
+                            JsonNode post = item.get("post");
+                            if (post == null) continue;
+
+                            String playlistUrl = extractVideoPlaylistUrl(post.get("embed"));
+                            if (playlistUrl == null) continue;
+
+                            String postId = extractPostId(post);
+                            if (!seen.add(postId)) continue;
+
+                            String postUri     = post.path("uri").asText("");
+                            String handle      = post.path("author").path("handle").asText("unknown");
+                            String displayName = post.path("author").path("displayName").asText("");
+                            String did         = post.path("author").path("did").asText("");
+                            JsonNode record    = post.path("record");
+                            String text        = record.path("text").asText("");
+                            String createdAt   = record.path("createdAt").asText("");
+                            String altText     = record.path("embed").path("alt").asText(null);
+                            List<String> tags  = extractHashtags(record.get("facets"));
+                            List<String> langs = extractLangs(record.get("langs"));
+                            String thumbnail   = extractThumbnailUrl(post.get("embed"));
+                            int likes    = post.path("likeCount").asInt(0);
+                            int reposts  = post.path("repostCount").asInt(0);
+                            int replies  = post.path("replyCount").asInt(0);
+                            int quotes   = post.path("quoteCount").asInt(0);
+
+                            all.add(new VideoPost(postId, postUri, handle, displayName, did,
+                                text, altText, tags, langs, createdAt, playlistUrl, thumbnail,
+                                likes, reposts, replies, quotes));
+                        }
+                        cursor = root.path("cursor").asText(null);
+                        pages++;
+                        System.out.println("  [Bluesky] page " + pages + ": " + all.size() + " video posts so far");
+                        Thread.sleep(300);
+                        if (cursor == null || cursor.isEmpty()) break;
+                    }
+                } catch (Exception e) {
+                    System.out.println("  [Bluesky] feed error: " + e.getMessage());
+                    break;
                 }
-
-                JsonNode root = mapper.readTree(response.body().string());
-                JsonNode feed = root.get("feed");
-                if (feed == null || !feed.isArray() || feed.isEmpty()) break;
-
-                for (JsonNode item : feed) {
-                    JsonNode post = item.get("post");
-                    if (post == null) continue;
-
-                    String playlistUrl = extractVideoPlaylistUrl(post.get("embed"));
-                    if (playlistUrl == null) continue;
-
-                    String postId      = extractPostId(post);
-                    String postUri     = post.path("uri").asText("");
-                    String handle      = post.path("author").path("handle").asText("unknown");
-                    String displayName = post.path("author").path("displayName").asText("");
-                    String did         = post.path("author").path("did").asText("");
-                    JsonNode record    = post.path("record");
-                    String text        = record.path("text").asText("");
-                    String createdAt   = record.path("createdAt").asText("");
-                    String altText     = record.path("embed").path("alt").asText(null);
-                    List<String> tags  = extractHashtags(record.get("facets"));
-                    List<String> langs = extractLangs(record.get("langs"));
-                    String thumbnail   = extractThumbnailUrl(post.get("embed"));
-                    int likes    = post.path("likeCount").asInt(0);
-                    int reposts  = post.path("repostCount").asInt(0);
-                    int replies  = post.path("replyCount").asInt(0);
-                    int quotes   = post.path("quoteCount").asInt(0);
-
-                    videoPosts.add(new VideoPost(postId, postUri, handle, displayName, did,
-                        text, altText, tags, langs, createdAt, playlistUrl, thumbnail,
-                        likes, reposts, replies, quotes));
-                }
-
-                JsonNode cursorNode = root.get("cursor");
-                cursor = (cursorNode != null && !cursorNode.isNull()) ? cursorNode.asText() : null;
-                if (cursor == null) break;
             }
         }
 
-        System.out.println("Found " + videoPosts.size() + " video posts in Bluesky trending feed.");
-
-        return videoPosts.stream()
+        System.out.println("Found " + all.size() + " Bluesky video posts.");
+        return all.stream()
             .sorted(Comparator.comparingInt(VideoPost::engagementScore).reversed())
             .limit(maxResults)
             .toList();

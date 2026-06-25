@@ -43,6 +43,9 @@ public class AccountWorker implements Runnable {
     private final ObjectMapper mapper;
     private final OkHttpClient client;
 
+    // Shared across all workers — only one download runs at a time
+    private static final AtomicBoolean downloadInProgress = new AtomicBoolean(false);
+
     private final AtomicBoolean           running       = new AtomicBoolean(false);
     private final AtomicBoolean           stopRequested = new AtomicBoolean(false);
     private final AtomicBoolean           forceNextRun  = new AtomicBoolean(false);
@@ -167,9 +170,33 @@ public class AccountWorker implements Runnable {
 
             pool.reload();
 
+            // If pool is low (< 3 videos), trigger a download before attempting uploads.
+            // Only one worker does this at a time (static flag); others wait briefly then re-check.
+            if (pool.availableCount() < 3) {
+                if (downloadInProgress.compareAndSet(false, true)) {
+                    System.out.println("[" + config.id() + "] Pool empty — triggering download...");
+                    status.set(Status.RUNNING);
+                    try {
+                        Main.downloadViral();
+                    } catch (Exception dlEx) {
+                        System.out.println("[" + config.id() + "] Download error: " + dlEx.getMessage());
+                    } finally {
+                        downloadInProgress.set(false);
+                    }
+                    pool.reload();
+                } else {
+                    // Another worker is downloading — wait up to 5 min then re-check
+                    System.out.println("[" + config.id() + "] Pool empty, download already in progress — waiting...");
+                    for (int i = 0; i < 60 && downloadInProgress.get() && !stopRequested.get(); i++) {
+                        Thread.sleep(5000);
+                    }
+                    pool.reload();
+                }
+            }
+
             for (String platform : uploaders.keySet()) {
                 if (stopRequested.get()) {
-                    System.out.println("[" + config.id() + "] Stop requested — exiting loop after " + platform);
+                    System.out.println("[" + config.id() + "] Stop requested — exiting loop");
                     break;
                 }
 
@@ -358,6 +385,8 @@ public class AccountWorker implements Runnable {
             System.out.println("[" + config.id() + "] Run FAILED: " + lastError.get());
         } finally {
             running.set(false);
+            // Ensure STOPPING always resolves to IDLE so the dashboard doesn't stay stuck
+            status.compareAndSet(Status.STOPPING, Status.IDLE);
         }
     }
 
