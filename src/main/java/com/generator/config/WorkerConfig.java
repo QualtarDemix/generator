@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 public record WorkerConfig(
     String id,
     String name,
+    String niche,   // e.g. "cricket", "bhojpuri", "comedy" — locks worker to content cluster
     YoutubeWorkerConfig youtube,
     FacebookWorkerConfig facebook,
     InstagramWorkerConfig instagram,

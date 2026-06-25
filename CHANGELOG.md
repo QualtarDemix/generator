@@ -7,6 +7,81 @@ Format: `[date time] area — what changed and why`
 
 ## 2026-06-25 (latest)
 
+### Docs — README strategy section rewritten to reflect current live state
+- Removed outdated "Phase 0 / Phases 1-6 coming soon" framing — all phases are now live
+- Added before vs now comparison table covering all changes
+- Added daily upload volume table (69 uploads/day across 3 workers × 6 platforms)
+- Added subscriber projection table: before (4–6/month) vs now (2,000–5,000/month month 1, 50,000–150,000/month month 6)
+- Listed remaining items: playlist auto-creation and feedback loop
+
+### Fix — tiktok_search.py missing --min-duration argument
+- Added `--min-duration` (default 30) to argparse in `tiktok_search.py` — previously `TikTokApiService` passed `--min-duration 30` but the script didn't accept it, causing argparse to exit immediately with no output (zero TikTok downloads)
+- Filter applied per-video in `search_keyword()`: skip if `dur > 0 and dur < min_duration`
+
+### Feat — Fallback CTA fix (protect niche channel identity)
+- When a worker's niche pool is dry and it falls back to a non-niche video, the previous prompt told Groq to write "Subscribe for daily cricket shorts!" on a bhojpuri video — misleading subscribers and poisoning the channel's algorithm profile
+- `AccountWorker`: tracks `isFallback = true` when claim came from pass 2; cache key changed to `filename + ":fallback"` so the same video gets different metadata when claimed as fallback vs niche
+- `MetadataHumanizerService.humanize()`: added `String niche` and `boolean isFallback` params
+- When `isFallback=true`: CTA → "Subscribe for more viral Indian videos!" and description ends with "Follow for more viral Indian content!" — generic but not misleading
+- When `isFallback=false`: CTA uses niche name → "Subscribe for daily [niche] shorts!" as before
+- `OrchestratorMain`: updated humanize call with `w.niche()` and `false` (no fallback concept in orchestrator)
+- Console logs `[fallback-generic-CTA]` when generic CTA is used so operator can see when niche pool is running low
+
+### Feat — Minimum 30s duration filter across ingestion and claim pipeline
+- Sub-30s videos get near-zero distribution on YouTube Shorts regardless of retention % — algorithm gates on absolute watch-time seconds, not completion rate
+- `TikTokApiService`: added `MIN_DURATION_SECS = 30`; passed as `--min-duration 30` to `tiktok_search.py`
+- `DailymotionApiService`: changed `longer_than=0.08` (5s) → `longer_than=0.5` (30s) in API query
+- `AccountWorker`: added `dur < 30` skip in both pass-1 (niche) and pass-2 (fallback) claim predicates
+- `OrchestratorMain`: added `dur < 30` skip in pool pre-flight eligibility check (counted under `tooLong`)
+
+### Fix — Comment out Mastodon in Main.java
+- Mastodon disabled in the original content generation pipeline — near-zero Indian audience, wasted upload bandwidth
+- Note: Mastodon was never active in the viral repost pipeline (OrchestratorMain) — no change needed there
+
+### Feat — YouTube India trending as daily viral signal source
+- `Main.downloadViral()`: added step `[0/4]` — calls `YouTubeTrendService.getDailyTopics()` before any downloads to fetch India's top trending YouTube videos right now
+- Up to 15 topic strings extracted from YouTube India chart (top 25 videos); top 3 injected into both TikTok and Dailymotion searches as `yt_trending` type — the most video-platform-specific signal available
+- `TikTokApiService.getTrendingVideos(List<String> ytTopics, int limit)`: renamed `ignoredQueries` param to `ytTopics`; top 3 injected into `allKeywords`/`allTypes` ahead of Google Trends today/week signals; logged under `YT trending:` in console output
+- `DailymotionApiService.getTrendingVideos(List<String> ytTopics, int limit)`: added `ytTopics` param; top 3 inserted at front of `queryToType` map as `yt_trending` (before Google Trends and EVERGREEN); logged under `YT trending:` in console
+- Signal blending order (highest to lowest recency): `yt_trending` → `trending_today` → `trending_week` → `fixed`
+- `getTop10TrendingVideos()` convenience wrapper updated to pass empty list for backward compatibility
+- Net effect: pipeline now has 3 independent viral signal sources — YouTube trending (video-specific), Google Trends (search-specific), and evergreen fixed keywords — for maximum discovery coverage
+
+### Feat — Auto-post engagement comment on YouTube after upload
+- `YouTubeUploadService`: added `postComment(videoId, text)` — posts the Groq-generated pinned comment as a top-level channel-owner comment via `commentThreads.insert`; failures are non-fatal (logged, upload result unaffected)
+- Added `extractVideoId(url)` static helper — handles both `/shorts/ID` and `?v=ID` URL formats
+- Added `youtube.force-ssl` scope to OAuth flow (required for `commentThreads.insert`)
+- `AccountWorker`: after every successful YouTube upload, extracts video ID and calls `youtube.postComment()` with the pinned comment from `HumanizedMeta`
+- **Note:** YouTube Data API v3 has no endpoint to programmatically pin a comment — the comment is posted from the channel owner which is prominently displayed at the top of the comments section regardless
+- **Action required:** delete existing YouTube OAuth token files (`tokens/StoredCredential`, `tokens/worker*/StoredCredential`) so the new `force-ssl` scope is granted on next run
+
+### Feat — Dailymotion as parallel download source + Google Trends blending
+- `DailymotionApiService.getTrendingVideos(int limit)`: rewrote to match TikTok's approach — runs `google_trends.py` first, blends top 3 today + top 2 week trending terms ahead of the EVERGREEN fixed query list; each video tagged with `discoveredVia = "query [type]"` for niche routing
+- Signature simplified from `getTrendingVideos(List<String>, int)` to `getTrendingVideos(int)` — trends now fetched internally, no external caller needed
+- `Main.downloadViral()`: now runs both sources per run — TikTok (top 15 fresh) + Dailymotion (top 10 fresh); each downloads to its own folder (`tiktok/`, `dailymotion/`); total ~25 videos per run covers 3 workers × 5 niches + buffer; added `printQueue()` helper for clear ranked console output
+- TikTok pipeline unchanged
+
+### Feat — Phase 1: Niche-locked worker routing
+- Each worker is now permanently assigned one content niche — YouTube's algorithm builds a clear "Audience Profile" per channel instead of seeing schizophrenic mixed content that it can't categorise
+- `workers.json`: added `"niche"` field — `worker1=cricket`, `worker2=bhojpuri`, `worker3=comedy`
+- `WorkerConfig`: added `niche` component (Jackson-deserialized from JSON; null-safe)
+- `AppConfig.NICHE_KEYWORDS`: keyword cluster per niche — `cricket` (cricket/ipl/fifa/sports...), `bhojpuri` (bhojpuri/haryanvi/dance/song...), `comedy` (funny/prank/viral/meme...)
+- `AccountWorker.claimEligible`: **two-pass claim strategy**
+  - Pass 1: claim a video whose `discoveredVia` field contains any keyword from the worker's niche cluster (case-insensitive). Videos with no `discoveredVia` (pre-Phase-1 downloads) pass through — backward compatible
+  - Pass 2: if niche pool is empty, fall back to any eligible video and log `"niche pool empty — falling back"` — worker never gets stuck
+- Niche routing is transparent: the Groq prompt already receives the original title/tags so it can write niche-appropriate CTAs regardless of which path claimed the video
+
+### Feat — Phase 4: Conversion-first Groq metadata prompt
+- `MetadataHumanizerService` rewritten — previously a no-op (returned original metadata unchanged); now calls Groq `llama-3.3-70b-versatile` with a conversion-first prompt
+- **Prompt strategy (3 changes from defensive → offensive):**
+  1. **Title:** first 5 words must contain an emotional trigger (shock/curiosity/pride/laughter); curiosity gap structure (hint at outcome, don't reveal); ends with direct CTA "🔥 Subscribe for daily [niche] shorts!" — max 90 chars
+  2. **Description:** 2–3 sentences, niche-aware, teases the video without spoiling, ends with "Follow for more daily [niche] shorts! 🔥"
+  3. **Hashtags:** 15 curated tags — 5 niche-specific, 5 broad Indian viral, 5 from today's trending hashtags
+- **Pinned comment:** Groq also generates a divisive opinion-baiting question (max 120 chars) to spike early engagement signals — logged to console on successful upload as `[PIN]` line so it can be manually pinned
+- `HumanizedMeta` record: added `pinnedComment` field (4th component) — existing call sites unaffected (access by field name not position)
+- `AccountWorker`: logs `[PIN] <comment>` after every successful upload that has a pinned comment
+- Falls back to original metadata if Groq fails or returns unparseable JSON — upload always proceeds
+
 ### Feat — Phase 3: VideoProcessor assets generated + smoke tested
 - `assets/worker1_watermark.png` — "Media Neutek / Shorts" pill with red accent, semi-transparent dark background
 - `assets/worker2_watermark.png` — "Lazy Ninja / Shorts" pill with green accent

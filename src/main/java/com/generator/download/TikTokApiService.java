@@ -31,6 +31,7 @@ public class TikTokApiService {
 
     private static final int MAX_PER_FIXED    = 20;  // 4 × 20 = 80
     private static final int MAX_PER_TRENDING = 20;  // up to 5 trending × 20 = 100
+    private static final int MIN_DURATION_SECS = 30;
     private static final int MAX_DURATION_SECS = 90;
 
     // Trending: take top N from today and week
@@ -43,7 +44,12 @@ public class TikTokApiService {
         this.mapper = mapper;
     }
 
-    public List<VideoPost> getTrendingVideos(List<String> ignoredQueries, int limit) throws Exception {
+    /**
+     * @param ytTopics YouTube India trending topics from {@link com.generator.service.YouTubeTrendService}.
+     *                 Top 3 are injected as {@code yt_trending} keywords alongside Google Trends.
+     *                 Pass {@code List.of()} if unavailable.
+     */
+    public List<VideoPost> getTrendingVideos(List<String> ytTopics, int limit) throws Exception {
         String scriptDir = System.getProperty("user.dir");
 
         // ── Step 1: fetch Google Trends ────────────────────────────────────
@@ -63,6 +69,11 @@ public class TikTokApiService {
             allKeywords.add(kw);
             allTypes.add("fixed");
         }
+        // YouTube India trending topics — injected before Google Trends (most video-platform-specific signal)
+        for (int i = 0; i < Math.min(3, ytTopics.size()); i++) {
+            allKeywords.add(ytTopics.get(i));
+            allTypes.add("yt_trending");
+        }
         for (int i = 0; i < Math.min(TOP_TODAY, todayTerms.size()); i++) {
             allKeywords.add(todayTerms.get(i));
             allTypes.add("trending_today");
@@ -74,6 +85,8 @@ public class TikTokApiService {
 
         System.out.println("=== TikTok keyword search ===");
         System.out.println("  Fixed:          " + FIXED_KEYWORDS);
+        if (!ytTopics.isEmpty())
+            System.out.println("  YT trending:    " + ytTopics.subList(0, Math.min(3, ytTopics.size())));
         if (!todayTerms.isEmpty())
             System.out.println("  Trending today: " + todayTerms.subList(0, Math.min(TOP_TODAY, todayTerms.size())));
         if (!weekTerms.isEmpty())
@@ -91,6 +104,7 @@ public class TikTokApiService {
             "--keywords",        kwArg,
             "--keyword-types",   typeArg,
             "--max-per-keyword", String.valueOf(MAX_PER_TRENDING),
+            "--min-duration",    String.valueOf(MIN_DURATION_SECS),
             "--max-duration",    String.valueOf(MAX_DURATION_SECS)
         );
 

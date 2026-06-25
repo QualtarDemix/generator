@@ -42,7 +42,7 @@ public class Main {
         TrendingHashtagService trendingHashtags = new TrendingHashtagService(client, mapper);
 
         YouTubeUploadService   youtubeUploader  = new YouTubeUploadService();
-        MastodonUploadService  mastodonUploader = new MastodonUploadService(client, mapper);
+        // MastodonUploadService  mastodonUploader = new MastodonUploadService(client, mapper); // disabled — near-zero Indian audience
         // FacebookUploadService  facebookUploader  = new FacebookUploadService(client, mapper);
         // InstagramUploadService instagramUploader = new InstagramUploadService(client, mapper);
 
@@ -95,19 +95,7 @@ public class Main {
             System.out.println("YouTube upload failed: " + e.getMessage());
         }
 
-        // 7. Upload to Mastodon
-        try {
-            if (tracker.isUploaded(finalPath, "mastodon")) {
-                System.out.println("   Mastodon: already uploaded, skipping");
-            } else {
-                Thread.sleep(8000 + rnd.nextInt(12000));
-                String mastodonUrl = mastodonUploader.upload(finalPath, shortScript.getTitle(), shortScript.getScript(), hashtags);
-                tracker.markUploaded(finalPath, "mastodon");
-                System.out.println("   Mastodon: " + mastodonUrl);
-            }
-        } catch (Exception e) {
-            System.out.println("Mastodon upload failed: " + e.getMessage());
-        }
+        // Mastodon upload disabled — near-zero Indian audience, wasted bandwidth
 
         System.out.println("\nDONE!");
         System.out.println("   Video:    " + finalPath);
@@ -124,50 +112,82 @@ public class Main {
     public static void downloadViral() throws Exception {
         cleanOldVideos();
 
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper   = new ObjectMapper();
         MediaDownloadService downloader = new MediaDownloadService();
+        okhttp3.OkHttpClient http = new okhttp3.OkHttpClient.Builder()
+                .connectTimeout(java.time.Duration.ofSeconds(15))
+                .readTimeout(java.time.Duration.ofSeconds(30))
+                .build();
 
-        // Step 1: fetch metadata for all 4 queries (no download yet)
-        // TikTokApiService searches 4 keywords × 30 each = up to 120 candidates, sorted by views
-        System.out.println("=== Step 1: Fetching TikTok metadata (no download yet) ===");
-        List<VideoPost> allCandidates = new com.generator.download.TikTokApiService(mapper)
-                .getTrendingVideos(java.util.List.of(), 120);
+        // ── YouTube India Trending (shared signal for both sources) ───────
+        System.out.println("=== [0/4] Fetching YouTube India trending topics ===");
+        List<String> ytTopics = new com.generator.service.YouTubeTrendService(mapper).getDailyTopics();
+        System.out.println("[YTTrend] Injecting " + ytTopics.size() + " topic(s) into TikTok + Dailymotion searches.");
 
-        System.out.println("Total candidates fetched: " + allCandidates.size());
+        // ── TikTok ────────────────────────────────────────────────────────
+        System.out.println("\n=== [1/4] Fetching TikTok candidates ===");
+        List<VideoPost> tikTokCandidates = new com.generator.download.TikTokApiService(mapper)
+                .getTrendingVideos(ytTopics, 120);
+        System.out.println("TikTok total candidates: " + tikTokCandidates.size());
 
-        // Step 2: skip already-downloaded videos
-        java.util.Set<String> knownIds = loadKnownPostIds("tiktok");
-        List<VideoPost> fresh = new java.util.ArrayList<>();
-        int skipped = 0;
-        for (VideoPost v : allCandidates) {
-            if (knownIds.contains(v.getPostId())) {
-                skipped++;
-            } else {
-                fresh.add(v);
-            }
+        java.util.Set<String> knownTikTok = loadKnownPostIds("tiktok");
+        List<VideoPost> freshTikTok = new java.util.ArrayList<>();
+        int skippedTikTok = 0;
+        for (VideoPost v : tikTokCandidates) {
+            if (knownTikTok.contains(v.getPostId())) skippedTikTok++;
+            else freshTikTok.add(v);
         }
-        System.out.println("Already on disk: " + skipped + " | New candidates: " + fresh.size());
+        System.out.println("TikTok — already on disk: " + skippedTikTok + " | new: " + freshTikTok.size());
 
-        // Step 3: already sorted by views — take top 20 (3 workers × 5 videos + buffer)
-        int maxDownload = 20;
-        List<VideoPost> toDownload = fresh.subList(0, Math.min(fresh.size(), maxDownload));
+        // ── Dailymotion ───────────────────────────────────────────────────
+        System.out.println("\n=== [2/4] Fetching Dailymotion candidates ===");
+        List<VideoPost> dmCandidates = new com.generator.download.DailymotionApiService(http, mapper)
+                .getTrendingVideos(ytTopics, 60);
+        System.out.println("Dailymotion total candidates: " + dmCandidates.size());
 
-        System.out.println("\n=== Step 3: Top " + toDownload.size() + " by views (3 workers × 5 videos + buffer) ===");
-        for (int i = 0; i < toDownload.size(); i++) {
-            VideoPost v = toDownload.get(i);
-            String views = v.getViews() >= 1_000_000
-                ? String.format("%.1fM", v.getViews() / 1_000_000.0)
-                : v.getViews() >= 1_000 ? String.format("%.0fK", v.getViews() / 1_000.0)
-                : String.valueOf(v.getViews());
-            System.out.printf("  %2d. [%s views] @%s — %s%n", i + 1, views, v.getAuthorHandle(),
-                v.getText().length() > 60 ? v.getText().substring(0, 60) + "…" : v.getText());
+        java.util.Set<String> knownDM = loadKnownPostIds("dailymotion");
+        List<VideoPost> freshDM = new java.util.ArrayList<>();
+        int skippedDM = 0;
+        for (VideoPost v : dmCandidates) {
+            if (knownDM.contains(v.getPostId())) skippedDM++;
+            else freshDM.add(v);
         }
+        System.out.println("Dailymotion — already on disk: " + skippedDM + " | new: " + freshDM.size());
 
-        // Step 4: download
-        System.out.println("\n=== Step 4: Downloading " + toDownload.size() + " video(s) ===");
-        if (!toDownload.isEmpty()) downloader.downloadVideos(toDownload, "tiktok");
+        // ── Pick top N from each source (already sorted by views) ────────
+        // TikTok: 15 — primary source, fast Playwright download
+        // Dailymotion: 10 — secondary source, REST API + yt-dlp
+        // Total: 25 videos → covers 3 workers × 5 each + buffer for each niche
+        int maxTikTok = 15;
+        int maxDM     = 10;
+        List<VideoPost> toDownloadTikTok = freshTikTok.subList(0, Math.min(freshTikTok.size(), maxTikTok));
+        List<VideoPost> toDownloadDM     = freshDM.subList(0, Math.min(freshDM.size(), maxDM));
 
-        System.out.println("\nDownload complete.");
+        System.out.println("\n=== [3/4] Download queue ===");
+        System.out.println("TikTok → " + toDownloadTikTok.size() + " videos");
+        printQueue(toDownloadTikTok);
+        System.out.println("Dailymotion → " + toDownloadDM.size() + " videos");
+        printQueue(toDownloadDM);
+
+        System.out.println("\n=== [4/4] Downloading ===");
+        if (!toDownloadTikTok.isEmpty()) downloader.downloadVideos(toDownloadTikTok, "tiktok");
+        if (!toDownloadDM.isEmpty())     downloader.downloadVideos(toDownloadDM, "dailymotion");
+
+        System.out.println("\nDownload complete — "
+                + toDownloadTikTok.size() + " TikTok + " + toDownloadDM.size() + " Dailymotion.");
+    }
+
+    private static void printQueue(List<VideoPost> list) {
+        for (int i = 0; i < list.size(); i++) {
+            VideoPost v = list.get(i);
+            long views = v.getViews();
+            String vStr = views >= 1_000_000 ? String.format("%.1fM", views / 1_000_000.0)
+                        : views >= 1_000      ? String.format("%.0fK", views / 1_000.0)
+                        : String.valueOf(views);
+            String text = v.getText() != null && v.getText().length() > 55
+                    ? v.getText().substring(0, 55) + "…" : v.getText() != null ? v.getText() : "";
+            System.out.printf("  %2d. [%s views] @%s — %s%n", i + 1, vStr, v.getAuthorHandle(), text);
+        }
     }
 
     /** Count videos from sourceFolder whose file is on disk and not yet uploaded to targetPlatform. */

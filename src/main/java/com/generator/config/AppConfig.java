@@ -83,6 +83,26 @@ public class AppConfig {
     public static final String OKRU_APP_SECRET = com.generator.config.Secrets.get("OKRU_APP_SECRET");   // secret key (application_secret_key)
     public static final String OKRU_TOKEN      = MEDIA_DIR + "/okru_token.json";
 
+    // ── Niche routing — keyword clusters per worker niche ────────────────
+    // Used by AccountWorker to match video's discoveredVia against worker's niche.
+    // Add more synonyms here as content evolves — the pool claim predicate checks
+    // if discoveredVia contains ANY keyword in the cluster (case-insensitive).
+    public static final java.util.Map<String, java.util.List<String>> NICHE_KEYWORDS =
+        java.util.Map.of(
+            "cricket",  java.util.List.of(
+                "cricket", "ipl", "world cup", "dhoni", "virat", "rohit",
+                "t20", "odi", "bcci", "wicket", "stadium", "sports",
+                "football", "fifa", "match", "goal", "score"),
+            "bhojpuri", java.util.List.of(
+                "bhojpuri", "haryanvi", "haryana", "arkestra", "sapna",
+                "stage show", "folk", "desi", "song", "music", "dance",
+                "bhajan", "gana", "punjab", "punjabi"),
+            "comedy",   java.util.List.of(
+                "funny", "comedy", "prank", "meme", "laugh", "joke",
+                "fail", "viral", "entertainment", "india funny", "desi comedy",
+                "reaction", "skit", "roast")
+        );
+
     // ── Topic pool (for original Shorts generator) ────────────────────────
     public static final List<String> TOPIC_POOL = List.of(
         "a secret about [famous place] they don't want you to know",

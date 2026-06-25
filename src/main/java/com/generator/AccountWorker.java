@@ -220,22 +220,53 @@ public class AccountWorker implements Runnable {
                 // Duration cap for short-form platforms (captured as effectively-final for lambda)
                 Integer maxSec = AppConfig.PLATFORM_MAX_SECS.get(platform);
 
-                // Claim the first eligible video atomically
+                // Build niche keyword list once (null/empty = no filter)
+                java.util.List<String> nicheKws = config.niche() != null && !config.niche().isBlank()
+                    ? AppConfig.NICHE_KEYWORDS.getOrDefault(config.niche(), java.util.List.of())
+                    : java.util.List.of();
+
+                // Pass 1: claim a video that matches this worker's niche
                 VideoEntry claimed = pool.claimEligible(config.id(), candidate -> {
                     if (candidate.source().equals(platform)) return false;
                     if (tracker.isUploaded(candidate.filename(), platform))       return false;
                     if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
                     if (tracker.hasFailed(candidate.filename(), platform))        return false;
-                    if (maxSec != null) {
+                    // Niche filter: skip videos whose discoveredVia doesn't match this worker's niche.
+                    // Videos with no discoveredVia (pre-Phase-1 downloads) pass through always.
+                    if (!nicheKws.isEmpty()) {
+                        String via = candidate.metadata().path("discoveredVia").asText("").toLowerCase();
+                        if (!via.isEmpty() && nicheKws.stream().noneMatch(via::contains)) return false;
+                    }
+                    if (maxSec != null || true) { // always check min duration
                         int dur = durCache.computeIfAbsent(candidate.filename(), k -> {
                             int d = candidate.metadata().path("durationSeconds").asInt(0);
                             return d > 0 ? d : probeDuration(
                                     Path.of(AppConfig.VIRAL_REELS_DIR, candidate.source(), candidate.filename()));
                         });
-                        if (dur > 0 && dur > maxSec) return false;
+                        if (dur > 0 && dur < 30) return false; // skip sub-30s videos — too short for algorithm
+                        if (maxSec != null && dur > 0 && dur > maxSec) return false;
                     }
                     return true;
                 });
+
+                // Pass 2: niche pool dry — fall back to any eligible video so the worker
+                // isn't stuck. Logged clearly so the operator knows niche content is running low.
+                boolean isFallback = false;
+                if (claimed == null && !nicheKws.isEmpty()) {
+                    System.out.println("[" + config.id() + "][" + platform + "] niche pool empty — falling back to any eligible video");
+                    isFallback = true;
+                    claimed = pool.claimEligible(config.id(), candidate -> {
+                        if (candidate.source().equals(platform)) return false;
+                        if (tracker.isUploaded(candidate.filename(), platform))       return false;
+                        if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
+                        if (tracker.hasFailed(candidate.filename(), platform))        return false;
+                        int dur = durCache.computeIfAbsent(candidate.filename(), f -> probeDuration(
+                                Path.of(AppConfig.VIRAL_REELS_DIR, candidate.source(), f)));
+                        if (dur > 0 && dur < 30) return false;
+                        if (maxSec != null && dur > 0 && dur > maxSec) return false;
+                        return true;
+                    });
+                }
 
                 if (claimed == null) {
                     System.out.println("[" + config.id() + "][" + platform + "] pool exhausted for this platform");
@@ -246,16 +277,18 @@ public class AccountWorker implements Runnable {
 
                 Path videoPath = Path.of(AppConfig.VIRAL_REELS_DIR, claimed.source(), claimed.filename());
 
-                // Humanize metadata (Groq call — cached per file across platforms)
-                if (!metaCache.containsKey(claimed.filename())) {
+                // Humanize metadata (Groq call — cached per file+fallback-flag across platforms)
+                String metaCacheKey = claimed.filename() + (isFallback ? ":fallback" : "");
+                if (!metaCache.containsKey(metaCacheKey)) {
                     String origTitle = claimed.metadata().path("title").asText(
                             claimed.postId().isEmpty() ? "video" : claimed.postId());
                     String origDesc  = claimed.metadata().path("description").asText(null);
                     List<String> origTags = new ArrayList<>();
                     for (JsonNode ht : claimed.metadata().path("hashtags")) origTags.add(ht.asText());
                     try {
-                        metaCache.put(claimed.filename(),
-                                humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags));
+                        metaCache.put(metaCacheKey,
+                                humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags,
+                                        config.niche(), isFallback));
                     } catch (Exception humEx) {
                         System.out.println("[" + config.id() + "][" + platform + "] humanizer failed: "
                                 + humEx.getMessage());
@@ -263,7 +296,7 @@ public class AccountWorker implements Runnable {
                         continue;
                     }
                 }
-                HumanizedMeta meta = metaCache.get(claimed.filename());
+                HumanizedMeta meta = metaCache.get(metaCacheKey);
 
                 System.out.println("[" + config.id() + "][" + platform + "] uploading " + claimed.filename());
                 System.out.println("[" + config.id() + "] Title: " + meta.title());
@@ -297,6 +330,11 @@ public class AccountWorker implements Runnable {
                     runSuccesses.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title());
                     tracker.logEvent("ok", platform, platform + " → " + url + "  \"" + meta.title() + "\"");
                     System.out.println("[" + config.id() + "][OK] " + platform + " -> " + url);
+                    // Auto-post pinned comment on YouTube uploads
+                    if (platform.startsWith("youtube") && meta.pinnedComment() != null && !meta.pinnedComment().isBlank()) {
+                        String videoId = YouTubeUploadService.extractVideoId(url);
+                        if (videoId != null) youtube.postComment(videoId, meta.pinnedComment());
+                    }
 
                 } catch (Exception e) {
                     String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();

@@ -7,9 +7,13 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.StreamSupport;
 
 public class DailymotionApiService {
@@ -74,35 +78,71 @@ public class DailymotionApiService {
         this.mapper = mapper;
     }
 
+    // How many trending terms to inject (same ratio as TikTok)
+    private static final int TOP_TODAY = 3;
+    private static final int TOP_WEEK  = 2;
+
     public List<VideoPost> getTop10TrendingVideos() throws Exception {
         return getTrendingVideos(List.of(), 40);
     }
 
-    /** Called with today's dynamic queries from Main. Falls back to evergreen if queries is empty. */
-    public List<VideoPost> getTrendingVideos(List<String> dailyQueries, int limit) throws Exception {
-        // Combine: daily trends first (more relevant today), then evergreen base
-        List<String> queries = new ArrayList<>(dailyQueries);
-        for (String e : EVERGREEN) {
-            if (!queries.contains(e)) queries.add(e);
+    /**
+     * Fetch Dailymotion candidates with Google Trends + YouTube India trending blending.
+     * Order: YT trending → Google Trends today → Google Trends week → EVERGREEN fixed.
+     * Each video is tagged with discoveredVia = "query [type]" for niche routing.
+     *
+     * @param ytTopics YouTube India trending topics from {@link com.generator.service.YouTubeTrendService}.
+     *                 Top 3 are prepended as {@code yt_trending} queries. Pass {@code List.of()} if unavailable.
+     */
+    public List<VideoPost> getTrendingVideos(List<String> ytTopics, int limit) throws Exception {
+        // ── Step 1: Google Trends ──────────────────────────────────────────
+        List<String> todayTerms = new ArrayList<>();
+        List<String> weekTerms  = new ArrayList<>();
+        try {
+            fetchGoogleTrends(todayTerms, weekTerms);
+        } catch (Exception e) {
+            System.err.println("  [DM/trends] Failed: " + e.getMessage() + " — using evergreen only");
         }
-        System.out.println("Fetching Dailymotion videos for " + queries.size() + " queries...");
 
+        // ── Step 2: blended query list (YT trending first, then Google Trends, then evergreen) ──
+        // Map preserves insertion order and avoids duplicates
+        Map<String, String> queryToType = new LinkedHashMap<>();
+        for (int i = 0; i < Math.min(3, ytTopics.size()); i++)
+            queryToType.put(ytTopics.get(i), "yt_trending");
+        for (int i = 0; i < Math.min(TOP_TODAY, todayTerms.size()); i++)
+            queryToType.putIfAbsent(todayTerms.get(i), "trending_today");
+        for (int i = 0; i < Math.min(TOP_WEEK, weekTerms.size()); i++)
+            queryToType.putIfAbsent(weekTerms.get(i), "trending_week");
+        for (String e : EVERGREEN)
+            queryToType.putIfAbsent(e, "fixed");
+
+        System.out.println("=== Dailymotion keyword search ===");
+        System.out.println("  Fixed evergreen:  " + EVERGREEN.size() + " queries");
+        if (!ytTopics.isEmpty())
+            System.out.println("  YT trending:      " + ytTopics.subList(0, Math.min(3, ytTopics.size())));
+        if (!todayTerms.isEmpty())
+            System.out.println("  Trending today:   " + todayTerms.subList(0, Math.min(TOP_TODAY, todayTerms.size())));
+        if (!weekTerms.isEmpty())
+            System.out.println("  Trending week:    " + weekTerms.subList(0, Math.min(TOP_WEEK, weekTerms.size())));
+        System.out.println("  Total queries:    " + queryToType.size());
+
+        // ── Step 3: search each query ──────────────────────────────────────
         List<VideoPost> all = new ArrayList<>();
         java.util.Set<String> seen = new java.util.LinkedHashSet<>();
 
-        for (String query : queries) {
-            if (all.size() >= limit) break;
+        for (Map.Entry<String, String> entry : queryToType.entrySet()) {
+            if (all.size() >= limit * 3) break; // generous buffer before final sort
+            String query = entry.getKey();
+            String type  = entry.getValue();
             try {
                 String encoded = java.net.URLEncoder.encode(query, java.nio.charset.StandardCharsets.UTF_8);
-                // shorter_than / longer_than are in MINUTES (float), not seconds.
-                // 90s = 1.5min, 5s = 0.08min. language=hi ensures Indian content.
+                // shorter_than/longer_than are in MINUTES. 90s=1.5min, 5s=0.08min.
+                // language=hi ensures Indian content without over-filtering.
                 String url = API_BASE + "/videos?search=" + encoded
-                    + "&sort=visited&language=hi&shorter_than=1.5&longer_than=0.08&limit=25&fields=" + FIELDS;
+                    + "&sort=visited&language=hi&shorter_than=1.5&longer_than=0.5&limit=25&fields=" + FIELDS;
 
                 Request request = new Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "generator/1.0")
-                    .get().build();
+                    .url(url).header("User-Agent", "generator/1.0").get().build();
 
                 try (Response response = client.newCall(request).execute()) {
                     if (!response.isSuccessful()) {
@@ -113,26 +153,26 @@ public class DailymotionApiService {
                     JsonNode list = root.get("list");
                     if (list == null || !list.isArray()) continue;
 
+                    int added = 0;
                     for (JsonNode item : list) {
                         String postId = item.path("id").asText("");
                         if (postId.isEmpty() || !seen.add(postId)) continue;
 
+                        String username = item.path("owner.username").asText("unknown");
+                        if (BLOCKED_ACCOUNTS.contains(username.toLowerCase())) continue;
+
                         String title       = item.path("title").asText("");
                         String description = item.path("description").asText(null);
-                        String username    = item.path("owner.username").asText("unknown");
-
-                        // Skip known news agency re-uploaders
-                        if (BLOCKED_ACCOUNTS.contains(username.toLowerCase())) continue;
                         String screenName  = item.path("owner.screenname").asText("");
                         String ownerId     = item.path("owner.id").asText("");
                         String videoUrl    = item.path("url").asText("");
                         String thumbnail   = item.path("thumbnail_720_url").asText(null);
                         String language    = item.path("language").asText(null);
-                        int likes          = item.path("likes_total").asInt(0);
-                        int comments       = item.path("comments_total").asInt(0);
-                        int views          = item.path("views_total").asInt(0);
-                        int duration       = item.path("duration").asInt(0);
-                        long createdEpoch  = item.path("created_time").asLong(0);
+                        int    likes       = item.path("likes_total").asInt(0);
+                        int    comments    = item.path("comments_total").asInt(0);
+                        int    views       = item.path("views_total").asInt(0);
+                        int    duration    = item.path("duration").asInt(0);
+                        long   createdEpoch = item.path("created_time").asLong(0);
                         String createdAt   = createdEpoch > 0 ? Instant.ofEpochSecond(createdEpoch).toString() : "";
                         List<String> tags  = extractTags(item.get("tags"));
                         List<String> langs = language != null ? List.of(language) : List.of();
@@ -144,10 +184,12 @@ public class DailymotionApiService {
                         post.setVideoUrl(videoUrl);
                         post.setDuration(duration);
                         post.setViews(views);
+                        post.setDiscoveredVia(query + " [" + type + "]");
                         all.add(post);
+                        added++;
                     }
-                    System.out.println("  [DM] \"" + query + "\": " + all.size() + " total so far");
-                    Thread.sleep(500);
+                    System.out.println("  [DM] \"" + query + "\" [" + type + "]: +" + added + " → " + all.size() + " total");
+                    Thread.sleep(400);
                 }
             } catch (Exception e) {
                 System.err.println("  [DM] query failed (\"" + query + "\"): " + e.getMessage());
@@ -158,8 +200,46 @@ public class DailymotionApiService {
             .sorted(java.util.Comparator.comparingInt(VideoPost::getViews).reversed())
             .limit(limit)
             .toList();
-        System.out.println("Found " + result.size() + " Dailymotion Indian dance videos.");
+        System.out.println("[DM] Done — " + result.size() + " candidates (sorted by views).");
         return result;
+    }
+
+    // ── Google Trends (same google_trends.py as TikTok pipeline) ─────────────
+
+    private void fetchGoogleTrends(List<String> todayOut, List<String> weekOut) throws Exception {
+        System.out.println("  [DM/trends] Fetching Google Trends (India + Global)...");
+        String scriptDir = System.getProperty("user.dir");
+        List<String> cmd = List.of(resolvePython(), scriptDir + "/google_trends.py");
+        Process proc = new ProcessBuilder(cmd).redirectErrorStream(false).start();
+
+        Thread errThread = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getErrorStream()))) {
+                String line; while ((line = r.readLine()) != null)
+                    System.err.println("  [DM/google_trends] " + line);
+            } catch (Exception ignored) {}
+        });
+        errThread.setDaemon(true); errThread.start();
+
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+            String line; while ((line = r.readLine()) != null) sb.append(line);
+        }
+        proc.waitFor(60, java.util.concurrent.TimeUnit.SECONDS);
+        proc.destroyForcibly();
+
+        String output = sb.toString().trim();
+        if (output.isEmpty()) return;
+
+        JsonNode root = mapper.readTree(output);
+        for (JsonNode t : root.path("today")) { String s = t.asText("").trim(); if (!s.isEmpty()) todayOut.add(s); }
+        for (JsonNode t : root.path("week"))  { String s = t.asText("").trim(); if (!s.isEmpty()) weekOut.add(s); }
+        System.out.println("  [DM/trends] Today: " + todayOut.size() + " terms, Week: " + weekOut.size() + " terms");
+    }
+
+    private static String resolvePython() {
+        for (String p : new String[]{"/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"})
+            if (new java.io.File(p).canExecute()) return p;
+        return "python3";
     }
 
     private List<String> extractTags(JsonNode tagsNode) {

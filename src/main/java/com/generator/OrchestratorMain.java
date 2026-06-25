@@ -146,6 +146,7 @@ public class OrchestratorMain {
                     if (tracker.hasFailed(file, platform)) { prevFailed++; continue; }
                     int dur = v.path("durationSeconds").asInt(0);
                     if (dur <= 0) dur = probeDuration(vp);
+                    if (dur > 0 && dur < 30) { tooLong++; continue; } // sub-30s too short for algorithm
                     Integer maxSec = PLATFORM_MAX_SECS.get(platform);
                     if (maxSec != null && dur > 0 && dur > maxSec) { tooLong++; continue; }
                     if ("mastodon".equals(platform) && vp.toFile().length() > 95L * 1024 * 1024) { tooLarge++; continue; }
@@ -291,7 +292,7 @@ public class OrchestratorMain {
                     List<String> origTags = new ArrayList<>();
                     for (JsonNode ht : video.path("hashtags")) origTags.add(ht.asText());
                     try {
-                        metaCache.put(downloadedFile, humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags));
+                        metaCache.put(downloadedFile, humanizer.humanize(origTitle, origDesc, origTags, trendingHashtags, w.niche(), false));
                     } catch (Exception humEx) {
                         System.out.println("  [SKIP] humanizer failed for " + downloadedFile + ": " + humEx.getMessage());
                         continue;

@@ -11,6 +11,10 @@ import com.google.api.client.http.InputStreamContent;
 import com.google.api.client.json.jackson2.JacksonFactory;
 import com.google.api.client.util.store.FileDataStoreFactory;
 import com.google.api.services.youtube.YouTube;
+import com.google.api.services.youtube.model.Comment;
+import com.google.api.services.youtube.model.CommentSnippet;
+import com.google.api.services.youtube.model.CommentThread;
+import com.google.api.services.youtube.model.CommentThreadSnippet;
 import com.google.api.services.youtube.model.Video;
 import com.google.api.services.youtube.model.VideoSnippet;
 import com.google.api.services.youtube.model.VideoStatus;
@@ -28,7 +32,8 @@ public class YouTubeUploadService {
     private static final JacksonFactory JSON_FACTORY = JacksonFactory.getDefaultInstance();
     private static final List<String> SCOPES = List.of(
             "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.readonly"
+            "https://www.googleapis.com/auth/youtube.readonly",
+            "https://www.googleapis.com/auth/youtube.force-ssl"  // required for commentThreads.insert
     );
 
     private final YouTube youtube;
@@ -156,5 +161,38 @@ public class YouTubeUploadService {
             : "https://www.youtube.com/watch?v=" + videoId;
         System.out.println(label + " Uploaded! " + url);
         return url;
+    }
+
+    /**
+     * Posts a top-level comment from the channel owner on the given video.
+     * Requires youtube.force-ssl scope — tokens must be re-authorised if this scope is new.
+     * Note: the YouTube Data API v3 has no endpoint to programmatically *pin* a comment;
+     * this posts it as the first owner comment which is prominently displayed.
+     */
+    public void postComment(String videoId, String text) {
+        if (videoId == null || videoId.isBlank() || text == null || text.isBlank()) return;
+        try {
+            CommentSnippet commentSnippet = new CommentSnippet()
+                    .setTextOriginal(text);
+            Comment topLevel = new Comment()
+                    .setSnippet(commentSnippet);
+            CommentThreadSnippet threadSnippet = new CommentThreadSnippet()
+                    .setVideoId(videoId)
+                    .setTopLevelComment(topLevel);
+            CommentThread thread = new CommentThread()
+                    .setSnippet(threadSnippet);
+            youtube.commentThreads().insert(List.of("snippet"), thread).execute();
+            System.out.println("[YouTube] Comment posted: " + text);
+        } catch (Exception e) {
+            System.out.println("[YouTube] Comment post failed (non-fatal): " + e.getMessage());
+        }
+    }
+
+    /** Extracts video ID from a YouTube URL (shorts or watch). */
+    public static String extractVideoId(String url) {
+        if (url == null) return null;
+        if (url.contains("/shorts/")) return url.substring(url.lastIndexOf("/shorts/") + 8).split("[?&]")[0];
+        if (url.contains("v="))       return url.substring(url.indexOf("v=") + 2).split("[?&]")[0];
+        return null;
     }
 }
