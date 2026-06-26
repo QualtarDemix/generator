@@ -43,6 +43,9 @@ public class DashboardMain {
     // ── Analytics background cache ────────────────────────────────────────
     private static volatile String  perfCache   = null;   // null = never fetched
     private static volatile boolean perfLoading = false;
+    // YouTube analytics — cached separately for 24h to avoid burning API quota on every refresh
+    private static volatile String  ytCache          = null;
+    private static volatile java.time.Instant ytCacheFetchedAt = java.time.Instant.EPOCH;
     private static final java.util.concurrent.ExecutorService perfExec =
         java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "perf-fetch");
@@ -770,8 +773,7 @@ public class DashboardMain {
                 .readTimeout(Duration.ofSeconds(20)).build();
 
             // Thread-safe result lists — each worker task appends its ObjectNode
-            // ytList intentionally empty — YouTube analytics queries disabled
-            List<ObjectNode> ytList = new ArrayList<>();
+            List<ObjectNode> ytList = java.util.Collections.synchronizedList(new ArrayList<>());
             List<ObjectNode> fbList = java.util.Collections.synchronizedList(new ArrayList<>());
             List<ObjectNode> igList = java.util.Collections.synchronizedList(new ArrayList<>());
             List<ObjectNode> dmList = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -791,8 +793,52 @@ public class DashboardMain {
                 final JsonNode workerLog = log;
                 final String wid = cfg.id(), wname = cfg.name();
 
-                // ── YouTube analytics disabled — no queries to YouTube other than uploads ──
-                // if (cfg.youtube() != null) { ... }
+                // ── YouTube — channel stats, cached 24h (one API call per worker per day) ──
+                if (cfg.youtube() != null && cfg.youtube().isConfigured()) {
+                    final WorkerConfig yCfg = cfg;
+                    final String ywid = wid, ywname = wname;
+                    futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                        // Skip if YouTube cache is still fresh (< 24h old)
+                        if (ytCache != null && java.time.Duration.between(ytCacheFetchedAt, java.time.Instant.now()).toHours() < 24) {
+                            System.out.println("[YouTube/" + ywid + "] Using cached analytics (refreshes every 24h).");
+                            return;
+                        }
+                        try {
+                            System.out.println("[YouTube/" + ywid + "] Fetching channel stats...");
+                            com.google.api.client.json.gson.GsonFactory jf = com.google.api.client.json.gson.GsonFactory.getDefaultInstance();
+                            com.google.api.client.http.javanet.NetHttpTransport tr = com.google.api.client.googleapis.javanet.GoogleNetHttpTransport.newTrustedTransport();
+                            com.google.api.client.googleapis.auth.oauth2.GoogleClientSecrets secrets =
+                                com.google.api.client.googleapis.auth.oauth2.GoogleClientSecrets.load(jf,
+                                    new java.io.InputStreamReader(new java.io.FileInputStream(yCfg.youtube().resolvedSecretsFile())));
+                            com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeFlow flow =
+                                new com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeFlow.Builder(
+                                    tr, jf, secrets, List.of("https://www.googleapis.com/auth/youtube.readonly"))
+                                .setDataStoreFactory(new com.google.api.client.util.store.FileDataStoreFactory(new java.io.File(yCfg.youtube().tokenDir())))
+                                .setAccessType("offline").build();
+                            com.google.api.client.auth.oauth2.Credential cred = flow.loadCredential("user");
+                            if (cred == null) { System.out.println("[YouTube/" + ywid + "] No stored credential — skipping."); return; }
+                            com.google.api.services.youtube.YouTube yt = new com.google.api.services.youtube.YouTube.Builder(tr, jf, cred)
+                                .setApplicationName("generator").build();
+
+                            com.google.api.services.youtube.model.ChannelListResponse ch = yt.channels()
+                                .list(List.of("statistics", "snippet")).setMine(true).execute();
+                            if (ch.getItems() == null || ch.getItems().isEmpty()) return;
+
+                            com.google.api.services.youtube.model.Channel chan = ch.getItems().get(0);
+                            com.google.api.services.youtube.model.ChannelStatistics stats = chan.getStatistics();
+
+                            ObjectNode wn = mapper.createObjectNode();
+                            wn.put("workerId", ywid); wn.put("workerName", ywname);
+                            wn.put("channelTitle", chan.getSnippet() != null ? chan.getSnippet().getTitle() : ywname);
+                            wn.put("subscriberCount", stats.getSubscriberCount() != null ? stats.getSubscriberCount().longValue() : -1L);
+                            wn.put("totalViews",      stats.getViewCount()        != null ? stats.getViewCount().longValue()        : 0L);
+                            wn.put("videoCount",      stats.getVideoCount()       != null ? stats.getVideoCount().longValue()       : 0L);
+                            wn.set("videos", mapper.createArrayNode());
+                            synchronized (ytList) { ytList.add(wn); }
+                            System.out.println("[YouTube/" + ywid + "] Done — " + stats.getSubscriberCount() + " subscribers.");
+                        } catch (Exception e) { System.out.println("[YouTube/" + ywid + "] Error: " + e.getMessage()); }
+                    }, exec));
+                }
 
                 // ── Facebook (parallel) ───────────────────────────────
                 if (cfg.facebook() != null && cfg.facebook().isConfigured()) {
@@ -953,7 +999,22 @@ public class DashboardMain {
                 .get(60, java.util.concurrent.TimeUnit.SECONDS);
             exec.shutdown();
 
-            ArrayNode ytArr = mapper.createArrayNode(); ytList.forEach(ytArr::add);
+            // YouTube: if tasks used the cache (ytList empty), deserialize from ytCache.
+            // If tasks fetched fresh data, save to ytCache for next 24h.
+            ArrayNode ytArr;
+            if (!ytList.isEmpty()) {
+                ytArr = mapper.createArrayNode(); ytList.forEach(ytArr::add);
+                ytCache = mapper.writeValueAsString(ytArr);
+                ytCacheFetchedAt = java.time.Instant.now();
+                long hoursUntilRefresh = 24;
+                System.out.println("[YouTube] Analytics cached — next fetch in " + hoursUntilRefresh + "h.");
+            } else if (ytCache != null) {
+                ytArr = (ArrayNode) mapper.readTree(ytCache);
+                long hoursOld = java.time.Duration.between(ytCacheFetchedAt, java.time.Instant.now()).toHours();
+                System.out.println("[YouTube] Serving cached analytics (" + hoursOld + "h old, refreshes at " + (24 - hoursOld) + "h).");
+            } else {
+                ytArr = mapper.createArrayNode();
+            }
             ArrayNode fbArr = mapper.createArrayNode(); fbList.forEach(fbArr::add);
             ArrayNode igArr = mapper.createArrayNode(); igList.forEach(igArr::add);
             ArrayNode dmArr = mapper.createArrayNode(); dmList.forEach(dmArr::add);

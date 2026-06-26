@@ -5,7 +5,17 @@ Format: `[date time] area — what changed and why`
 
 ---
 
-## 2026-06-25 (latest)
+## 2026-06-26 (latest)
+
+### Feat — YouTube analytics re-enabled with 24h cache
+- YouTube analytics was previously fully disabled to avoid quota burns on every dashboard refresh
+- Now re-enabled with a 24h cache: `ytCache` (serialized JSON) + `ytCacheFetchedAt` (Instant) stored as static fields
+- On each `computePerformanceJson()` run: if cached data is < 24h old, YouTube tasks log "Using cached analytics" and skip the API call; Facebook/Instagram/Dailymotion still refresh normally
+- If cache is stale (> 24h), calls `channels.list(statistics, snippet)` with `mine=true` per worker — 1 quota unit per worker, 3 units/day total
+- Returns: `subscriberCount`, `totalViews`, `videoCount`, `channelTitle` per worker — shows subscriber count on dashboard Live tab
+- `ytList` changed from `ArrayList` (not thread-safe) to `Collections.synchronizedList` to match other platform lists
+
+## 2026-06-25
 
 ### Docs — README strategy section rewritten to reflect current live state
 - Removed outdated "Phase 0 / Phases 1-6 coming soon" framing — all phases are now live
