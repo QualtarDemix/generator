@@ -7,6 +7,10 @@ Format: `[date time] area — what changed and why`
 
 ## 2026-06-27 (latest)
 
+### Feat — Set Hindi language on bhojpuri worker YouTube uploads
+- `YouTubeUploadService`: added `defaultLanguage` field + `setDefaultLanguage(String)` setter; when set, applies `snippet.setDefaultLanguage` + `snippet.setDefaultAudioLanguage` on every upload
+- `AccountWorker`: sets `youtube.setDefaultLanguage("hi")` when worker niche is `"bhojpuri"` — tells YouTube the content is Hindi/Bhojpuri, improves regional search ranking
+
 ### Fix — Pool order tiktok→instagram→dailymotion; block instagram source on FB/IG platforms
 - `SharedPool`: source load order changed to `["tiktok", "instagram", "dailymotion"]`
 - `AccountWorker`: instagram-sourced videos blocked from `facebook-*` and `instagram-*` platforms in both pass-1 and pass-2 claim predicates — avoids Content ID cross-detection

@@ -37,6 +37,7 @@ public class YouTubeUploadService {
     );
 
     private final YouTube youtube;
+    private String defaultLanguage = null; // e.g. "hi" for Hindi/Bhojpuri uploads
 
     public YouTubeUploadService() throws Exception { this("./tokens"); }
 
@@ -127,6 +128,10 @@ public class YouTubeUploadService {
         snippet.setDescription(sanitizeYouTubeDescription(description + "\n\n" + hashtags));
         snippet.setTags(tags);
         snippet.setCategoryId("27"); // Education/Entertainment
+        if (defaultLanguage != null) {
+            snippet.setDefaultLanguage(defaultLanguage);
+            snippet.setDefaultAudioLanguage(defaultLanguage);
+        }
 
         VideoStatus status = new VideoStatus();
         status.setPrivacyStatus("public");
@@ -187,6 +192,8 @@ public class YouTubeUploadService {
             System.out.println("[YouTube] Comment post failed (non-fatal): " + e.getMessage());
         }
     }
+
+    public void setDefaultLanguage(String lang) { this.defaultLanguage = lang; }
 
     /** Extracts video ID from a YouTube URL (shorts or watch). */
     public static String extractVideoId(String url) {

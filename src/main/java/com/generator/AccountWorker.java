@@ -111,6 +111,7 @@ public class AccountWorker implements Runnable {
 
             // Instantiate services from per-worker credentials
             YouTubeUploadService youtube = new YouTubeUploadService(config.youtube().tokenDir(), config.youtube().resolvedSecretsFile());
+            if ("bhojpuri".equals(config.niche())) youtube.setDefaultLanguage("hi");
 
             FacebookUploadService facebook = (config.facebook() != null && config.facebook().isConfigured())
                     ? new FacebookUploadService(client, mapper,
