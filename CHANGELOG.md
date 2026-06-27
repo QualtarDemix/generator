@@ -5,7 +5,15 @@ Format: `[date time] area — what changed and why`
 
 ---
 
-## 2026-06-26 (latest)
+## 2026-06-27 (latest)
+
+### Fix — Pool sorted by views desc, TikTok preferred, Instagram visible, thumbnails fixed
+- `SharedPool.reload()`: removed random shuffle — now sorts by `engagement.views` descending so highest-view videos are always claimed first; workers get the best content regardless of which worker runs first
+- Source load order changed from `["dailymotion", "tiktok", "instagram"]` → `["tiktok", "dailymotion", "instagram"]` — TikTok loads first, within-source order preserved before global sort
+- Dashboard pool/uploads/failures/analytics APIs: added `"instagram"` to all source lookup lists (was missing from all 6 occurrences of `List.of("tiktok", "bluesky", "dailymotion", "reddit")`) — Instagram pool videos now show in Pool tab
+- Pool tab thumbnail fix: local `thumbnailUrl` filenames now checked for existence before serving — missing/deleted thumb files return empty string instead of broken `/thumb/` 404
+
+## 2026-06-26
 
 ### Feat — YouTube analytics re-enabled with 24h cache
 - YouTube analytics was previously fully disabled to avoid quota burns on every dashboard refresh

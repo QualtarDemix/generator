@@ -341,7 +341,7 @@ public class DashboardMain {
 
             // Count downloaded videos on disk across all sources
             int dlCount = 0;
-            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String source : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = mapper.readTree(metaFile.toFile());
@@ -376,7 +376,7 @@ public class DashboardMain {
             Map<String, String> thumbMap    = new HashMap<>();
             Map<String, String> videoUrlMap = new HashMap<>();
             Map<String, String> sourceMap   = new HashMap<>(); // filename → bluesky/reddit/etc.
-            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String source : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 try {
@@ -441,7 +441,7 @@ public class DashboardMain {
             Map<String, String> thumbMap    = new HashMap<>();
             Map<String, String> videoUrlMap = new HashMap<>();
             Map<String, String> sourceMap   = new HashMap<>();
-            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String source : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = mapper.readTree(metaFile.toFile());
@@ -529,7 +529,7 @@ public class DashboardMain {
                     }
                 });
             }
-            for (String source : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String source : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode videos = m.readTree(metaFile.toFile());
@@ -548,8 +548,16 @@ public class DashboardMain {
                     row.put("discoveredVia",v.path("discoveredVia").asText(""));
                     row.put("fileSize",     onDisk ? new java.io.File(AppConfig.VIRAL_REELS_DIR + "/" + source + "/" + file).length() : 0L);
                     String rawThumb = v.path("thumbnailUrl").asText("");
-                    String thumbUrl = (!rawThumb.isEmpty() && !rawThumb.startsWith("http"))
-                        ? "/thumb/" + source + "/" + rawThumb : rawThumb;
+                    String thumbUrl = "";
+                    if (!rawThumb.isEmpty()) {
+                        if (!rawThumb.startsWith("http")) {
+                            // local file — only serve if it actually exists on disk
+                            Path tp = Path.of(AppConfig.VIRAL_REELS_DIR, source, rawThumb);
+                            if (Files.exists(tp)) thumbUrl = "/thumb/" + source + "/" + rawThumb;
+                        } else {
+                            thumbUrl = rawThumb; // CDN URL — pass through
+                        }
+                    }
                     row.put("thumbnailUrl", thumbUrl);
                     row.put("videoUrl",     v.path("videoUrl").asText(""));
                     row.put("author",       v.path("author").path("handle").asText(""));
@@ -573,7 +581,7 @@ public class DashboardMain {
             // Build filename → thumbnailUrl/source from metadata
             Map<String, String> thumbMap  = new HashMap<>();
             Map<String, String> sourceMap = new HashMap<>();
-            for (String src : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String src : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
                 if (!Files.exists(metaFile)) continue;
                 JsonNode arr = mapper.readTree(metaFile.toFile());
@@ -756,7 +764,7 @@ public class DashboardMain {
 
             // Build filename → download-source map (bluesky/reddit/dailymotion/twitch)
             Map<String, String> sourceMap = new HashMap<>();
-            for (String src : List.of("tiktok", "bluesky", "dailymotion", "reddit")) {
+            for (String src : List.of("tiktok", "dailymotion", "instagram", "bluesky", "reddit")) {
                 Path mp = Path.of(AppConfig.VIRAL_REELS_DIR, src, "metadata.json");
                 if (!Files.exists(mp)) continue;
                 try {

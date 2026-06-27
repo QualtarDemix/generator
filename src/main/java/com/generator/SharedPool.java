@@ -38,7 +38,8 @@ public class SharedPool {
      */
     public synchronized void reload() {
         available.clear();
-        for (String source : List.of("dailymotion", "tiktok", "instagram")) {
+        // TikTok first — higher quality source; sorted by views desc within each source
+        for (String source : List.of("tiktok", "dailymotion", "instagram")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) continue;
             try {
@@ -48,7 +49,7 @@ public class SharedPool {
                     String file = v.path("downloadedFile").asText("");
                     if (file.isEmpty()) continue;
                     if (!Files.exists(Path.of(AppConfig.VIRAL_REELS_DIR, source, file))) continue;
-                    if (claimed.containsKey(file)) continue; // already owned this session
+                    if (claimed.containsKey(file)) continue;
                     String postId = v.path("postId").asText("");
                     available.offer(new VideoEntry(source, file, postId, v));
                 }
@@ -56,9 +57,13 @@ public class SharedPool {
                 System.out.println("[SharedPool] Failed to load " + source + ": " + e.getMessage());
             }
         }
-        // Shuffle so workers get a random mix of sources, not all-bluesky then all-reddit
+        // Sort by views descending — highest-view videos claimed first, regardless of source
         List<VideoEntry> all = new ArrayList<>(available);
-        Collections.shuffle(all);
+        all.sort((a, b) -> {
+            long va = a.metadata().path("engagement").path("views").asLong(0);
+            long vb = b.metadata().path("engagement").path("views").asLong(0);
+            return Long.compare(vb, va);
+        });
         available.clear();
         available.addAll(all);
         System.out.println("[SharedPool] Reloaded — " + available.size() + " available, " + claimed.size() + " claimed");
