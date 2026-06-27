@@ -38,8 +38,8 @@ public class SharedPool {
      */
     public synchronized void reload() {
         available.clear();
-        // TikTok first — higher quality source; sorted by views desc within each source
-        for (String source : List.of("tiktok", "dailymotion", "instagram")) {
+        // TikTok first, then Instagram, then Dailymotion; sorted globally by views desc after load
+        for (String source : List.of("tiktok", "instagram", "dailymotion")) {
             Path metaFile = Path.of(AppConfig.VIRAL_REELS_DIR, source, "metadata.json");
             if (!Files.exists(metaFile)) continue;
             try {

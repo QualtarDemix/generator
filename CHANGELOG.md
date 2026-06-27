@@ -7,6 +7,10 @@ Format: `[date time] area — what changed and why`
 
 ## 2026-06-27 (latest)
 
+### Fix — Pool order tiktok→instagram→dailymotion; block instagram source on FB/IG platforms
+- `SharedPool`: source load order changed to `["tiktok", "instagram", "dailymotion"]`
+- `AccountWorker`: instagram-sourced videos blocked from `facebook-*` and `instagram-*` platforms in both pass-1 and pass-2 claim predicates — avoids Content ID cross-detection
+
 ### Fix — Pool sorted by views desc, TikTok preferred, Instagram visible, thumbnails fixed
 - `SharedPool.reload()`: removed random shuffle — now sorts by `engagement.views` descending so highest-view videos are always claimed first; workers get the best content regardless of which worker runs first
 - Source load order changed from `["dailymotion", "tiktok", "instagram"]` → `["tiktok", "dailymotion", "instagram"]` — TikTok loads first, within-source order preserved before global sort

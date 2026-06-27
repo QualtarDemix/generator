@@ -228,6 +228,9 @@ public class AccountWorker implements Runnable {
                 // Pass 1: claim a video that matches this worker's niche
                 VideoEntry claimed = pool.claimEligible(config.id(), candidate -> {
                     if (candidate.source().equals(platform)) return false;
+                    // Never upload instagram-sourced videos to Facebook or Instagram — Content ID risk
+                    if ("instagram".equals(candidate.source()) &&
+                        (platform.startsWith("facebook") || platform.startsWith("instagram"))) return false;
                     if (tracker.isUploaded(candidate.filename(), platform))       return false;
                     if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
                     if (tracker.hasFailed(candidate.filename(), platform))        return false;
@@ -257,6 +260,9 @@ public class AccountWorker implements Runnable {
                     isFallback = true;
                     claimed = pool.claimEligible(config.id(), candidate -> {
                         if (candidate.source().equals(platform)) return false;
+                    // Never upload instagram-sourced videos to Facebook or Instagram — Content ID risk
+                    if ("instagram".equals(candidate.source()) &&
+                        (platform.startsWith("facebook") || platform.startsWith("instagram"))) return false;
                         if (tracker.isUploaded(candidate.filename(), platform))       return false;
                         if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
                         if (tracker.hasFailed(candidate.filename(), platform))        return false;
