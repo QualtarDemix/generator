@@ -5,7 +5,320 @@ Format: `[date time] area — what changed and why`
 
 ---
 
-## 2026-06-27 (latest)
+## 2026-07-07
+
+### Fix — Facebook/Dailymotion full pagination + chart click tooltips (`DashboardMain.java`)
+- Facebook: was stopping at 50 videos per worker (150 total across 3 workers) — now follows `paging.next` cursor to fetch ALL videos
+- Dailymotion: same fix — now paginates via `page` param + `has_more` flag, limit bumped to 100 per page
+- Added `picture` field to Facebook `/videos` Graph API call so thumbnails are returned
+- Backend now stores `thumb` on each Facebook video node
+- Frontend Facebook cards now render actual thumbnails (linked to FB watch page) with graceful fallback to icon placeholder
+- Added `showChartTip(event, text)` JS function — shows floating tooltip on click
+- `svgDateVsViews` dots now clickable (larger r=5, `data-tip` attr triggers tooltip showing date + views)
+- `svgCumulativeViews` now adds per-point clickable circles across the full line (previously only had end dot)
+- `chartWrap` wrapper div gets `position:relative` for tooltip positioning context
+
+---
+
+## 2026-07-06
+
+### Feat — YouTube per-video analytics + new dashboard graphs (`DashboardMain.java`)
+
+**Dashboard Analytics tab — YouTube improvements:**
+
+1. **Backend: actual video data fetched from YouTube API**
+   - Previously: `videos` array was always empty — charts had no data
+   - Now: `channels.list` adds `contentDetails` to get the uploads playlist ID; then `playlistItems.list` (50 most recent) + `videos.list` (statistics + snippet + contentDetails) fetched in a single batch
+   - Per video: title, views, likes, comments, publishedAt, thumbnail URL, durationSecs, isShort (≤60s), URL
+   - Quota cost: 1 (channels) + 1 (playlistItems) + 1 (videos) = 3 units/worker/day × 3 workers = 9 units/day — well within 10K/day limit
+
+2. **New charts (YouTube only):**
+   - `svgSubGauge` — SVG semicircle gauge showing subscriber count vs 1,000 YPP goal
+   - `svgTopVideos` — horizontal bar chart for top 10 videos by views; Shorts vs Video badge on each bar
+   - `svgShortsVsVideos` — side-by-side avg views comparison: Shorts (≤60s) vs Videos; includes count and total views
+   - Existing cumulative views + date trend charts preserved
+
+3. **Stats bar enhancements:**
+   - Subscriber count added as first stat cell (YouTube only)
+   - Video count shown from channel data if no tracked videos yet
+
+4. **Infrastructure:**
+   - `dashHtml1` split into `dashHtml1` + `dashHtml1b` to stay under JVM 64KB string constant pool limit
+   - LaunchAgent `com.generator.dashboard.plist` deleted — nothing auto-starts; user starts pipeline manually
+   - Previous process (PID 80294) stopped
+
+---
+
+## 2026-07-05
+
+### Fix — Thorough bug audit: cross-worker dupes, garbage titles, exclusive violations (`AccountWorker.java`, `MetadataHumanizerService.java`, `OrchestratorMain.java`)
+
+**Bugs found via upload log audit:**
+
+**1. Cross-worker same-file uploads (97 historical cases)**
+Same source video uploaded to same platform by multiple workers (e.g. `48_cricket83736.mp4` on youtube-short by all 3 workers). Caused by old OrchestratorMain having no niche routing — all workers uploaded any video. Niche routing now prevents recurrence, but added safety net: `isUploadedByAnyOtherWorker()` in AccountWorker checks all other workers' upload logs before claiming a video.
+
+**2. Blank/garbage titles (9 cases — "ehhh", ".", "slow", "0.0")**
+Source videos with garbage original titles (single word < 12 chars, numbers only) were passed to Groq as-is. Groq sometimes echoed them back. Fix: `isGarbageTitle()` replaces garbage input with `"[niche] viral video"` before sending to Groq. If Groq still returns garbage output, retries once at temperature=1.0.
+
+**3. Exclusive pair violations (10 historical cases)**
+instagram-reel + facebook-reel both uploaded for same file. Historical from old pipeline — current `isUploaded()` EXCLUSIVE check prevents new violations. `EXCLUSIVE` map renamed to `EXCLUSIVE_PLATFORMS` (public) so AccountWorker's cross-worker check can reference it.
+
+**4. Rate limits showing "?" in Python audit**
+False alarm — audit script used wrong key ("resetAt" vs "coolUntil"). All rate limits expired July 1, pipeline unblocked.
+
+---
+
+### Fix — Duplicate titles across uploads (`MetadataHumanizerService.java`, `AccountWorker.java`, `OrchestratorMain.java`)
+
+**Root cause:** Groq's title formulas were too rigid. "UP के इस गाँव में 2019 में जो हुआ वो आज तक... | असली घटना" was generated 4 times for worker3 because the cursed formula always defaulted to UP + 2019. Same issue for worker2 (bhojpuri formula) and worker1 (cricket).
+
+**Fix (two layers):**
+1. `MetadataHumanizerService` — new `humanize()` overload accepts `usedTitles` set. Injects a "TITLES ALREADY USED — DO NOT REPEAT" block into the Groq prompt so it's forced to pick a different location, player, or year.
+2. `AccountWorker` — after humanizing, checks `tracker.getUsedTitles(platform)` for collision. If the generated title already exists on that platform, re-calls Groq with the used titles list. New `SimpleTracker.getUsedTitles()` method returns all lowercase titles logged for a given platform.
+
+---
+
+### Fix — Download not triggered when pool has videos but all already uploaded (`AccountWorker.java`)
+
+**Root cause:** `availableCountForNiche()` counts files on disk matching niche keywords regardless of upload status. 10 bhojpuri files all fully uploaded still showed `nicheAvail = 10` — download never triggered, pipeline stalled indefinitely with "pool exhausted" on every platform.
+
+**Fix:** At end of every run, if `totalOk == 0`, fire a background download thread. Zero uploads is the definitive signal the pool is genuinely exhausted. Download runs in background; worker returns to IDLE immediately so the next scheduled run finds fresh content.
+
+---
+
+### Refactor — Strip trending injection, lock each source to one niche (`TikTokApiService.java`, `DailymotionApiService.java`, `Main.java`)
+
+**Why:** YouTube trending + Google Trends were injecting off-niche keywords (Adele, Anirudh Ravichander, etc.) polluting the pool with videos no worker could ever claim. Each channel needs one niche to build subscriber identity — mixed content confuses the algorithm.
+
+**TikTok fixed keywords (2 per niche):**
+- cricket (worker1):  `virat kohli ipl`, `dhoni cricket`
+- bhojpuri (worker2): `bhojpuri`, `bhojpuri song`
+- cursed (worker3):   `haunted india ghost story`, `india paranormal mystery`
+
+**Dailymotion (bhojpuri only — DM has no cricket/cursed catalogue):**
+- `bhojpuri arkestra dance`, `bhojpuri stage show`, `bhojpuri folk song`, `khesari lal yadav`, `pawan singh bhojpuri`
+- Removed: `haryanvi dance`, `sapna choudhary dance`, `anjali raghav dance` (wrong niche for worker2)
+
+**Also removed:** YouTube trending fetch (`YouTubeTrendService`) and Google Trends calls from both services — no longer needed. `downloadViral()` steps renumbered 1–3.
+
+---
+
+### Fix — Download not triggered when niche pool empty but total pool >= 3 (`AccountWorker.java`, `SharedPool.java`)
+
+**Root cause:** `pool.availableCount()` returns the total count across all niches. If 11 off-niche videos (e.g. "Anirudh Ravichander", "One Name" from yt_trending) filled the pool, `availableCount()` returned 11 — so `< 3` was false and no download was triggered. Each worker then found 0 niche-matching videos and skipped all platforms with "pool empty", while the download that would fix it was never fired.
+
+**Fix:**
+- Added `SharedPool.availableCountForNiche(nicheKeywords)` — counts only videos whose `discoveredVia` matches the worker's niche keyword list.
+- `AccountWorker` now computes `nicheKwsEarly` before the pool check and also triggers download when `nicheAvail < 1` (niche has nothing), not just when total pool `< 3`.
+- Added a log line: `[workerN] Pool: X total, Y niche-eligible` so the problem is immediately visible in future.
+
+---
+
+## 2026-07-04
+
+### Fix — Off-niche trending videos polluting the pool (`Main.java`)
+
+**Root cause:** YouTube India trending topics injected as `yt_trending` keywords (e.g. "One Name", "Anirudh Ravichander", "KALYANI MUSIC") produced 10–11 TikTok candidates that matched no worker niche (cricket/bhojpuri/cursed). These videos were downloaded, entered the pool, and stayed there permanently — no worker's predicate could ever claim them. This wasted pool slots and made it harder for workers to reach their daily budget.
+
+**Fix:** Added `filterNicheMatchedCandidates()` in `Main.downloadViral()` that runs after dedup but before the download queue is built. Fixed-keyword videos (`[fixed]`) always pass through. Trending videos (`yt_trending`, `trending_today`, `trending_week`) are kept only if their `discoveredVia` keyword contains at least one term from `AppConfig.NICHE_KEYWORDS`. Dropped candidates are logged to stdout with their keyword and title for visibility.
+
+---
+
+## 2026-07-03
+
+### Fix — Only one worker running at a time on startup (`WorkerScheduler.java`, `AccountWorker.java`)
+
+**Root cause (two parts):**
+1. Catch-up stagger was 3 min — all 3 workers fired within 9 min of each other on startup.
+   Worker1 claimed the download lock and ran TikTok Playwright (~10–15 min).
+   Workers 2 and 3 hit the download wait loop, but the timeout was only 5 min (60 × 5s).
+   After timing out they reloaded an empty pool, skipped all platforms, and exited to IDLE —
+   leaving only Worker1 running for the remaining 30–40 min of its run.
+
+2. During normal scheduled operation the design is intentional: workers fire 40 min apart
+   (`BASE_INTERVAL / N = 2h / 3`) to spread API load.
+
+**Fix:**
+- `CATCHUP_GAP_MS`: 3 min → 22 min. Workers 2 and 3 now start after Worker1 has finished downloading.
+- Download wait loop: 60 × 5s (5 min) → 240 × 5s (20 min). Safety net if workers still fire close together.
+
+
+### Fix — Dashboard worker upload count showing 0 on restart (`AccountWorker.java`)
+
+**Root cause:** `uploadCount` is an in-memory `AtomicInteger` initialized to 0 at construction. Every time the dashboard process restarts the counter resets, so the Workers panel always showed near-zero uploads even though `upload_log.json` had hundreds of historical entries.
+
+**Fix:** `AccountWorker` constructor now reads the `daily` section of the persisted `upload_log.json` and seeds `uploadCount` with the all-time total. The counter then continues incrementing correctly during the session. No functional change to upload logic.
+
+
+### Fix — Cleanup + download never triggering; stale pool lock (`Main.java`, `AccountWorker.java`)
+
+**Root cause:** `cleanOldVideos()` was called inside `downloadViral()`, which was only triggered when `pool.availableCount() < 3`. The pool had 31 files on disk (4+ days old), so count was always ≥ 3, download never ran, cleanup never ran — a self-reinforcing stall. Old files piled up indefinitely, no fresh content was ever fetched.
+
+**Symptom 1 — no new videos downloaded:** Pool always appeared full with stale files.
+
+**Symptom 2 — same video with different titles uploaded multiple times:** Same file appearing in pool across many runs; each run called Groq fresh, generating a new title. Cross-run cache doesn't exist — intentional for dedup, but combined with the stale pool made the same clips appear repeatedly in the dashboard with different titles across different platforms.
+
+**Fix:**
+- `cleanOldVideos()` visibility changed from package-private `static` to `public static` in `Main.java`
+- `AccountWorker.run()` now calls `Main.cleanOldVideos()` unconditionally before `pool.reload()` and the download threshold check, using the existing `downloadInProgress` flag to ensure only one worker runs cleanup at a time
+- After cleanup removes files older than 2 days, pool count drops → download threshold check naturally triggers `downloadViral()` for fresh content
+
+
+### Feat — Phase 5: per-worker subscriber-conversion title framing (`MetadataHumanizerService.java`, `README.md`)
+
+**Research basis:** 74% of Shorts views come from non-subscribers; average conversion is 0.17%. The single biggest lever is channel identity clarity in the title. Each worker now gets a dedicated Groq system persona and title formula tuned to subscriber conversion rather than views.
+
+**worker1 — Media Neutek (Cricket):**
+- System persona: bold opinionated cricket analyst; every title is debate-bait
+- Formula A: `"[Bold claim about player/team] | [Cricket keyword]"` — e.g. *"Kohli Proved Everyone Wrong | IPL 2024"*
+- Formula B: `"Why [Player/Team] [Did X] | [What It Means]"` — e.g. *"Why Bumrah is Unstoppable | Cricket Science"*
+- Pinned comment: opinion poll driving YES/NO split
+- Projected conversion: 0.1–0.2% → 0.5–0.8%
+
+**worker2 — Lazy Ninja (Bhojpuri):**
+- System persona: Bhojpuri viral content copywriter for UP/Bihar/MP audience
+- Hooks: sasural (ससुराल) humor, village nostalgia, celebrity name-drops (Khesari Lal Yadav, Pawan Singh, Shilpi Raj)
+- Always includes "Bhojpuri" or "भोजपुरी" to lock niche identity
+- Pinned comment: Hindi question making viewers tag village friends
+- Projected conversion: 0.1–0.2% → 0.4–0.7%
+
+**worker3 — Percolator (Cursed/Horror):**
+- System persona: Hindi paranormal copywriter — every clip reframed as a real documented incident
+- Required per title: (1) location/year specificity, (2) cliffhanger cut-off, (3) "असली घटना" or "Real Incident" signal
+- Formula: `"[Location] में [Year] में जो हुआ वो आज तक... | असली घटना"`
+- Pinned comment: fear-amplifying Hindi cliffhanger
+- Projected conversion: 0.1–0.2% → 1.0–2.5% (highest ceiling of the three)
+- Benchmark: Khooni Monday reached 1M subscribers in year 1 spending ₹28,000 using the same formula
+
+**Encoding fix:** Groq API request now uses explicit `UTF-8` byte encoding (`requestBody.getBytes(UTF_8)`); response decoded with `new String(body.bytes(), UTF_8)`. Previously default platform encoding could corrupt Devanagari characters if JVM or Content-Type header did not declare UTF-8.
+
+**Structural refactor:**
+- `callGroq()` now sends a `system` message alongside the `user` message
+- Monolithic prompt split into helper methods: `buildSystemPrompt()`, `buildTitleInstruction()`, `buildDescCta()`, `buildHashtagSeeds()`, `buildPinnedInstruction()`
+- Unused `tags` parameter removed from `callGroq()` (was passed in but never used in the prompt)
+
+**README.md updated:**
+- "Per-Worker Title Algorithm" section added with formula examples and benchmarks per worker
+- "Before vs Now" table updated to show Phase 4 → Phase 5 delta
+- Subscriber projections updated per-worker with 6-month Phase 5 outlook
+- worker3 niche corrected from "Comedy" to "Cursed" in the worker table
+
+
+### Feat — Use downloaded thumbnails on YouTube uploads (`YouTubeUploadService.java`, `AccountWorker.java`)
+- Added `setThumbnail(videoId, thumbPath)` to YouTubeUploadService — calls `youtube.thumbnails().set()` after each upload, fails silently if not permitted
+- AccountWorker now resolves `thumbnailUrl` from claimed video metadata (local file, not CDN URL) and passes it to `setThumbnail` on every YouTube upload
+- Thumbnails were already being downloaded locally during the download phase — they were just never being used
+
+### Remove — AI narration pipeline removed entirely (`AccountWorker.java`)
+- Removed `generateCursedNarration()` method, `VoiceoverService` instantiation, narration audio generation/mixing/cleanup
+- `VideoProcessor.process()` now called without narration audio for all workers
+- All workers now use standard crop/flip/watermark processing only
+
+### Fix — Instagram "Address already in use" port 8090 conflict (`InstagramUploadService.java`)
+- `killExistingTunnel()` now also kills any process holding port 8090 via `lsof -ti :8090 | kill -9`
+- Previously only cloudflared was killed; if the HttpServer from a prior upload didn't shut down cleanly the port stayed occupied, causing the next upload to fail immediately with "Address already in use"
+
+### Feat — Uploads tab: add Worker, Niche, File columns (`DashboardMain.java`)
+- `uploadsJson()` now extracts workerId from log filename and looks up worker name + niche from workerConfigs
+- Each upload row in the API response now includes: `workerId`, `workerName`, `niche`
+- HTML table: added Worker column (shows channel name, niche badge in colour, worker ID) and File column (truncated filename with full path on hover)
+- Date header colspan updated 4 → 6
+- Niche colour coding: cricket=blue, bhojpuri=pink, cursed=purple, comedy=orange
+
+### Fix — Remove cross-niche fallback; workers skip platform when niche pool empty (`AccountWorker.java`)
+- Removed Pass 2 fallback that uploaded any eligible video when niche pool ran dry
+- Previously: cricket worker uploaded haunted/bhojpuri videos to the cricket channel when short-form cricket content was exhausted — poisoning channel identity
+- Now: if no niche-matching video available for a platform, worker logs "niche pool empty — skipping" and moves on
+- Reason: YouTube niche-lock strategy requires every upload to reinforce channel identity
+
+### Fix — Dailymotion EVERGREEN: remove cricket/cursed queries returning garbage (`DailymotionApiService.java`)
+- Removed `india cricket highlights`, `rohit sharma six`, `india cricket match`, `ipl 2024 highlights` — DM search returns Taarak Mehta, CBSE news, Alien Earth trailers for these regardless of specificity
+- Removed all 8 haunted/paranormal queries (returned 0 results — DM has no Indian horror content)
+- Removed `india wedding dance viral` (returned Bollywood celebrity news)
+- Worker1 and worker3 now rely exclusively on TikTok for niche content; DM used only for bhojpuri/haryanvi
+
+### Fix — TikTok "india cricket viral" replaced with player-specific keywords (`TikTokApiService.java`)
+- `india cricket viral` triggered bot detection consistently (0 results)
+- Replaced with `virat kohli ipl`; `india funny video` replaced with `haunted india ghost story`
+
+### Feat — Worker3 (Percolator) pivoted to Cursed India niche (`workers.json`, `AccountWorker.java`)
+- `workers.json`: worker3 niche changed `"comedy"` to `"cursed"`
+- `generateCursedNarration()`: Groq writes 90-110 word atmospheric narration per video (BBC-documentary meets Indian folklore style)
+- `VoiceoverService`: added voice+speed overload; cursed worker uses Daniel voice at 150wpm
+- `VideoProcessor`: narration overload mixes narration at 100% over original audio ducked to 15%
+- Cursed NICHE_KEYWORDS: haunted, ghost, paranormal, mystery, bhangarh, folklore, horror etc.
+
+### Fix — YouTube MFK off for all workers; correct category per niche (`AccountWorker.java`, `AppConfig.java`)
+- `setMadeForKids(false)` for all workers (was true for cricket/comedy — killed recommendations and comments)
+- `NICHE_YOUTUBE_CATEGORY`: cricket=17 Sports, bhojpuri=10 Music, cursed=22 People&Blogs, default=24
+- Groq now rewrites title for YouTube search (max 65 chars, hook-first, niche-language-aware)
+
+---
+
+## 2026-06-30
+
+### Fix — YouTube algorithm fixes: MFK, category, title rewrite, upload cap
+
+Four bugs suppressing YouTube views, fixed together:
+
+**1. Made for Kids disabled for all workers (`AccountWorker.java`)**
+- `youtube.setMadeForKids(false)` for ALL niches, including cricket and comedy
+- Previous: `!"bhojpuri".equals(niche)` set MFK=true on cricket and comedy workers
+- MFK disables personalized recommendations, removes videos from Shorts feed for adults, and disables comments — killing all algorithmic signals
+
+**2. Correct YouTube category per niche (`AppConfig.java`, `AccountWorker.java`, `YouTubeUploadService.java`)**
+- Added `NICHE_YOUTUBE_CATEGORY` map: cricket→"17" (Sports), bhojpuri→"10" (Music), comedy→"23" (Comedy), default→"24" (Entertainment)
+- Added `categoryId` field + `setCategoryId()` setter to `YouTubeUploadService`
+- `AccountWorker` now sets category from map before each run
+- Previous: all content uploaded as category "27" (Education) — wrong signal for all three niches
+
+**3. Groq now rewrites title for YouTube search (`MetadataHumanizerService.java`)**
+- Prompt updated to generate a YouTube-search-optimized title (max 65 chars, hook-first, keyword-rich)
+- JSON response now includes `"title"` field; parsed and used as `finalTitle`
+- bhojpuri niche: Groq keeps Hindi/Hinglish; cricket/comedy: English preferred
+- Previous: original TikTok title kept verbatim — TikTok titles are FYP-optimized, not search-optimized; zero YouTube search traffic
+
+---
+
+## 2026-06-29
+
+### Fix — Scheduled runs killed during pre-download sleep
+- `run.sh`: removed 0–300s random sleep before download (download is an API call — timing patterns don't matter); upload pre-sleep reduced 60–240s → 30–90s
+- Root cause of recurring "exit 143" failures: macOS was killing the process during the long idle sleep before any actual work began
+
+### Fix — Auto-delete old video files on every download cycle
+- `Main.cleanOldVideos()`: rewritten to use `downloadedAt` from `metadata.json` instead of filesystem mtime; deletes MP4 + thumbnail files older than 2 days; metadata records kept intact for history/dedup; also cleans up `postId_thumb.jpg` pattern
+- Method changed from `private` to `static` so it's accessible from DownloadMain
+- `Main.downloadViral()`: calls `cleanOldVideos()` at the top so old files are purged before every new download cycle — ensures disk doesn't fill up while pool history is preserved
+
+---
+
+## 2026-06-27
+
+### Fix — Instagram uploads failing for worker1/worker2 (wrong token)
+- Root cause: `InstagramUploadService` was using a separate `instagram.accessToken` which doesn't have publishing rights; the Facebook Page access token is required by the Instagram Content Publishing API
+- `AccountWorker`: now always passes `facebook.userToken` to `InstagramUploadService`; falls back to `instagram.accessToken` only if no Facebook config exists
+- Worker3 (Percolator) was already using the same token for both — workers 1 & 2 were broken
+
+### Fix — Purge junk Dailymotion content; expand blocked-accounts list
+- Deleted 10 ringtone/movie-farm videos from `media/viral-reels/dailymotion/` pool (loveislife15dec, sumitmunda889, purustamyadav x3, sschanal x2, sajokes, naatdawat) — these were causing Dailymotion to be skipped (source = dailymotion, no eligible videos)
+- `DailymotionApiService`: added `sschanal`, `sajokes`, `naatdawat`, `loveislife15dec`, `sumitmunda889`, `purustamyadav` to `BLOCKED_ACCOUNTS` — will never be downloaded again
+
+### Feat — Groq generates viral hashtags; keeps original title only
+- `MetadataHumanizerService`: Groq now generates `description`, `hashtags` (15 curated, niche-aware, ignoring original junk tags), and `pinnedComment`; original title still kept as-is; `max_tokens` bumped 600→800
+
+### Feat — Mark non-bhojpuri YouTube uploads as Made for Kids
+- `YouTubeUploadService`: added `madeForKids` field (default false) + `setMadeForKids(boolean)` setter; `doUpload()` now uses it instead of hardcoded false
+- `AccountWorker`: sets `madeForKids=true` for all niches except bhojpuri (adult dance/song content)
+
+### Feat — Minimum views filter to avoid low-quality downloads
+- `tiktok_search.py`: added `--min-views` arg (default 100K); skips videos where `playCount > 0 && playCount < min_views`; `search_keyword()` accepts `min_views` param
+- `TikTokApiService`: passes `--min-views 100000` to script; bumped `MAX_PER_TRENDING` 20→30 to fetch more candidates before filtering
+- `DailymotionApiService`: added `MIN_VIEWS = 50_000`; skips items where `views_total > 0 && views_total < 50K`; per-query API limit bumped 25→50 for wider candidate pool
+
+### Feat — Pool tab: show download time column
+- `DashboardMain`: added "Downloaded" column to pool table header; each row now shows `downloadedAt` formatted via `fmt()` in muted style
 
 ### Feat — Set Hindi language on bhojpuri worker YouTube uploads
 - `YouTubeUploadService`: added `defaultLanguage` field + `setDefaultLanguage(String)` setter; when set, applies `snippet.setDefaultLanguage` + `snippet.setDefaultAudioLanguage` on every upload

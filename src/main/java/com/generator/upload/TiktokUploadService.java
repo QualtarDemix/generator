@@ -16,7 +16,7 @@ public class TiktokUploadService {
 
     private static final String AUTH_URL   = "https://www.tiktok.com/v2/auth/authorize/";
     private static final String TOKEN_URL  = "https://open.tiktokapis.com/v2/oauth/token/";
-    private static final String UPLOAD_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/";
+    private static final String UPLOAD_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/";
 
     private final OkHttpClient client;
     private final ObjectMapper mapper;
@@ -107,7 +107,7 @@ public class TiktokUploadService {
         {
             "post_info": {
                 "title": "%s",
-                "privacy_level": "SELF_ONLY",
+                "privacy_level": "PUBLIC_TO_EVERYONE",
                 "disable_duet": false,
                 "disable_comment": false,
                 "disable_stitch": false

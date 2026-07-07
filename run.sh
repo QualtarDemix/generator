@@ -38,18 +38,13 @@ fi
 
 download() {
     echo "=== Downloading viral videos ==="
-    if [ "$IS_MANUAL" = false ]; then
-        SLEEP_SEC=$(( RANDOM % 300 ))
-        echo "Sleeping ${SLEEP_SEC}s before download..."
-        sleep "$SLEEP_SEC"
-    fi
     $JAVA -cp "$JAR" com.generator.DownloadMain
 }
 
 upload() {
     echo "=== Running orchestrator ==="
     if [ "$IS_MANUAL" = false ]; then
-        SLEEP_SEC=$(( 60 + RANDOM % 180 ))
+        SLEEP_SEC=$(( 30 + RANDOM % 60 ))
         echo "Sleeping ${SLEEP_SEC}s before upload..."
         sleep "$SLEEP_SEC"
     fi

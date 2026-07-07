@@ -396,11 +396,23 @@ public class DashboardMain {
                 } catch (Exception ignored) {}
             }
 
+            // Build workerId → config lookup for worker name + niche
+            Map<String, WorkerConfig> wcMap = new HashMap<>();
+            if (workerConfigs != null) for (WorkerConfig wc : workerConfigs) wcMap.put(wc.id(), wc);
+
             Map<String, List<ObjectNode>> byDate = new TreeMap<>(Comparator.reverseOrder());
             List<Path> logs = allLogs();
             Set<String> seenLogs = new HashSet<>();
             for (Path p : logs) {
                 if (!seenLogs.add(p.toString()) || !Files.exists(p)) continue;
+                // Extract workerId from filename: upload_log_worker1.json → worker1
+                String fname = p.getFileName().toString();
+                String logWid = fname.replace("upload_log_", "").replace(".json", "");
+                if (logWid.equals("upload_log") || logWid.isEmpty()) logWid = "worker1";
+                WorkerConfig logWc = wcMap.get(logWid);
+                String logWorkerName = logWc != null ? logWc.name() : logWid;
+                String logNiche      = logWc != null && logWc.niche() != null ? logWc.niche() : "";
+                final String fwid = logWid, fwname = logWorkerName, fniche = logNiche;
                 JsonNode log = mapper.readTree(p.toFile());
                 log.path("uploads").fields().forEachRemaining(e -> {
                     String file = e.getKey();
@@ -416,6 +428,9 @@ public class DashboardMain {
                         u.put("thumbnailUrl", thumbMap.getOrDefault(file, ""));
                         u.put("videoUrl",     videoUrlMap.getOrDefault(file, ""));
                         u.put("source",       sourceMap.getOrDefault(file, ""));
+                        u.put("workerId",     fwid);
+                        u.put("workerName",   fwname);
+                        u.put("niche",        fniche);
                         String d = "unknown";
                         try { d = Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalDate().toString(); } catch (Exception ignored) {}
                         byDate.computeIfAbsent(d, k -> new ArrayList<>()).add(u);
@@ -829,7 +844,7 @@ public class DashboardMain {
                                 .setApplicationName("generator").build();
 
                             com.google.api.services.youtube.model.ChannelListResponse ch = yt.channels()
-                                .list(List.of("statistics", "snippet")).setMine(true).execute();
+                                .list(List.of("statistics", "snippet", "contentDetails")).setMine(true).execute();
                             if (ch.getItems() == null || ch.getItems().isEmpty()) return;
 
                             com.google.api.services.youtube.model.Channel chan = ch.getItems().get(0);
@@ -841,9 +856,138 @@ public class DashboardMain {
                             wn.put("subscriberCount", stats.getSubscriberCount() != null ? stats.getSubscriberCount().longValue() : -1L);
                             wn.put("totalViews",      stats.getViewCount()        != null ? stats.getViewCount().longValue()        : 0L);
                             wn.put("videoCount",      stats.getVideoCount()       != null ? stats.getVideoCount().longValue()       : 0L);
-                            wn.set("videos", mapper.createArrayNode());
+
+                            // ── Build videoId → source map from upload log ──────────────────────
+                            java.util.Map<String, String> ytIdToSource = new java.util.HashMap<>();
+                            try {
+                                java.nio.file.Path logP1 = java.nio.file.Path.of("./media/upload_log_" + ywid + ".json");
+                                java.nio.file.Path logP2 = java.nio.file.Path.of("./media/upload_log.json");
+                                java.nio.file.Path ytSrcLogPath = java.nio.file.Files.exists(logP1) ? logP1 : logP2;
+                                if (java.nio.file.Files.exists(ytSrcLogPath)) {
+                                    com.fasterxml.jackson.databind.JsonNode logNode = mapper.readTree(ytSrcLogPath.toFile());
+                                    logNode.path("uploads").fields().forEachRemaining(fe -> {
+                                        String filename = fe.getKey();
+                                        // Determine source from filename
+                                        String src = "unknown";
+                                        String lower = filename.toLowerCase();
+                                        if (lower.contains("bsky_social") || lower.contains("bsky")) {
+                                            src = "bluesky";
+                                        } else if (lower.contains("instagram") || lower.contains("_ig_")) {
+                                            src = "instagram";
+                                        } else if (lower.contains("reddit")) {
+                                            src = "reddit";
+                                        } else {
+                                            // last segment after final underscore (before .mp4)
+                                            String base = lower.replaceAll("\\.mp4$", "");
+                                            String[] parts = base.split("_");
+                                            String last = parts[parts.length - 1];
+                                            if (last.matches("\\d{15,}")) {
+                                                src = "tiktok";
+                                            } else if (last.matches("x[a-z0-9]{4,10}")) {
+                                                src = "dailymotion";
+                                            } else if (last.matches("[a-z0-9]{5,7}")) {
+                                                src = "reddit";
+                                            }
+                                        }
+                                        for (com.fasterxml.jackson.databind.JsonNode entry : fe.getValue()) {
+                                            String platform = entry.path("platform").asText("");
+                                            if (platform.startsWith("youtube")) {
+                                                String url = entry.path("url").asText("");
+                                                if (!url.isEmpty()) {
+                                                    String vid = url.replaceAll(".*/", "").replaceAll(".*=", "");
+                                                    if (!vid.isEmpty()) ytIdToSource.put(vid, src);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            } catch (Exception ignored) {}
+
+                            // ── Fetch per-video stats (uploads playlist → video IDs → statistics) ──
+                            com.fasterxml.jackson.databind.node.ArrayNode vidArr = mapper.createArrayNode();
+                            try {
+                                String uploadsPlaylistId = chan.getContentDetails() != null
+                                    && chan.getContentDetails().getRelatedPlaylists() != null
+                                    ? chan.getContentDetails().getRelatedPlaylists().getUploads() : null;
+                                if (uploadsPlaylistId != null) {
+                                    // Step 1: paginate through ALL videos in uploads playlist (1 quota unit per 50 items)
+                                    List<String> videoIds = new java.util.ArrayList<>();
+                                    String pageToken = null;
+                                    do {
+                                        com.google.api.services.youtube.YouTube.PlaylistItems.List req = yt.playlistItems()
+                                            .list(List.of("contentDetails"))
+                                            .setPlaylistId(uploadsPlaylistId)
+                                            .setMaxResults(50L);
+                                        if (pageToken != null) req.setPageToken(pageToken);
+                                        com.google.api.services.youtube.model.PlaylistItemListResponse piResp = req.execute();
+                                        if (piResp.getItems() != null) {
+                                            for (com.google.api.services.youtube.model.PlaylistItem pi : piResp.getItems()) {
+                                                if (pi.getContentDetails() != null && pi.getContentDetails().getVideoId() != null)
+                                                    videoIds.add(pi.getContentDetails().getVideoId());
+                                            }
+                                        }
+                                        pageToken = piResp.getNextPageToken();
+                                    } while (pageToken != null);
+
+                                    // Step 2: batch fetch in groups of 50 (1 quota unit per batch)
+                                    for (int b = 0; b < videoIds.size(); b += 50) {
+                                        List<String> batch = videoIds.subList(b, Math.min(b + 50, videoIds.size()));
+                                        com.google.api.services.youtube.model.VideoListResponse vResp = yt.videos()
+                                            .list(List.of("statistics", "snippet", "contentDetails"))
+                                            .setId(batch)
+                                            .setMaxResults(50L)
+                                            .execute();
+                                        if (vResp.getItems() != null) {
+                                            for (com.google.api.services.youtube.model.Video v : vResp.getItems()) {
+                                                ObjectNode vn = mapper.createObjectNode();
+                                                vn.put("id",  v.getId());
+                                                if (v.getSnippet() != null) {
+                                                    vn.put("title", v.getSnippet().getTitle() != null ? v.getSnippet().getTitle() : "");
+                                                    vn.put("at",    v.getSnippet().getPublishedAt() != null ? v.getSnippet().getPublishedAt().toStringRfc3339() : "");
+                                                    // Best thumbnail: maxres -> high -> medium -> default
+                                                    com.google.api.services.youtube.model.ThumbnailDetails td = v.getSnippet().getThumbnails();
+                                                    String thumb = null;
+                                                    if (td != null) {
+                                                        if (td.getMaxres() != null) thumb = td.getMaxres().getUrl();
+                                                        else if (td.getHigh() != null) thumb = td.getHigh().getUrl();
+                                                        else if (td.getMedium() != null) thumb = td.getMedium().getUrl();
+                                                        else if (td.getDefault() != null) thumb = td.getDefault().getUrl();
+                                                    }
+                                                    if (thumb != null) vn.put("thumb", thumb);
+                                                    // Tags
+                                                    if (v.getSnippet().getTags() != null && !v.getSnippet().getTags().isEmpty()) {
+                                                        com.fasterxml.jackson.databind.node.ArrayNode tagsArr = mapper.createArrayNode();
+                                                        v.getSnippet().getTags().forEach(tagsArr::add);
+                                                        vn.set("tags", tagsArr);
+                                                    }
+                                                }
+                                                if (v.getStatistics() != null) {
+                                                    vn.put("views",    v.getStatistics().getViewCount()    != null ? v.getStatistics().getViewCount().longValue()    : 0L);
+                                                    vn.put("likes",    v.getStatistics().getLikeCount()    != null ? v.getStatistics().getLikeCount().longValue()    : 0L);
+                                                    vn.put("comments", v.getStatistics().getCommentCount() != null ? v.getStatistics().getCommentCount().longValue() : 0L);
+                                                }
+                                                // Duration in seconds (ISO 8601 PT#M#S -> seconds)
+                                                if (v.getContentDetails() != null && v.getContentDetails().getDuration() != null) {
+                                                    try {
+                                                        long dur = java.time.Duration.parse(v.getContentDetails().getDuration()).getSeconds();
+                                                        vn.put("durationSecs", dur);
+                                                        vn.put("isShort", dur <= 60);
+                                                    } catch (Exception ignored) {}
+                                                }
+                                                vn.put("url", "https://www.youtube.com/watch?v=" + v.getId());
+                                                String src = ytIdToSource.getOrDefault(v.getId(), "");
+                                                if (!src.isEmpty()) vn.put("source", src);
+                                                vidArr.add(vn);
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (Exception ve) {
+                                System.out.println("[YouTube/" + ywid + "] Video fetch error: " + ve.getMessage());
+                            }
+                            wn.set("videos", vidArr);
                             synchronized (ytList) { ytList.add(wn); }
-                            System.out.println("[YouTube/" + ywid + "] Done — " + stats.getSubscriberCount() + " subscribers.");
+                            System.out.println("[YouTube/" + ywid + "] Done — " + stats.getSubscriberCount() + " subscribers, " + vidArr.size() + " videos.");
                         } catch (Exception e) { System.out.println("[YouTube/" + ywid + "] Error: " + e.getMessage()); }
                     }, exec));
                 }
@@ -878,30 +1022,36 @@ public class DashboardMain {
                                     fanCount = mapper.readTree(fanR.body().string()).path("fan_count").asLong(-1);
                                 }
                             } catch (Exception ignored) {}
-                            okhttp3.Request req = new okhttp3.Request.Builder()
-                                .url("https://graph.facebook.com/v19.0/" + fCfg.facebook().pageId()
-                                    + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true)&limit=50&access_token=" + pageToken)
-                                .get().build();
                             ObjectNode wn = mapper.createObjectNode();
                             wn.put("workerId", wid); wn.put("workerName", wname);
                             ArrayNode videos = mapper.createArrayNode();
                             long totViews = 0, totLikes = 0;
-                            try (okhttp3.Response r = http.newCall(req).execute()) {
-                                JsonNode json = mapper.readTree(r.body().string());
-                                for (JsonNode v : json.path("data")) {
-                                    long views = v.path("views").asLong(0);
-                                    long likes = v.path("likes").path("summary").path("total_count").asLong(0);
-                                    long coms  = v.path("comments").path("summary").path("total_count").asLong(0);
-                                    String desc = v.path("description").asText("");
-                                    String fbId = v.path("id").asText("");
-                                    ObjectNode vn = mapper.createObjectNode();
-                                    vn.put("id", fbId);
-                                    vn.put("title", desc.length() > 80 ? desc.substring(0, 80) : desc);
-                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
-                                    vn.put("at", v.path("created_time").asText(""));
-                                    vn.put("url", "https://www.facebook.com/watch?v=" + fbId);
-                                    vn.put("source", fbIdToSource.getOrDefault(fbId, ""));
-                                    videos.add(vn); totViews += views; totLikes += likes;
+                            // Paginate through ALL videos via cursor
+                            String nextUrl = "https://graph.facebook.com/v19.0/" + fCfg.facebook().pageId()
+                                + "/videos?fields=id,description,created_time,views,likes.summary(true),comments.summary(true),picture&limit=50&access_token=" + pageToken;
+                            while (nextUrl != null) {
+                                okhttp3.Request req = new okhttp3.Request.Builder().url(nextUrl).get().build();
+                                try (okhttp3.Response r = http.newCall(req).execute()) {
+                                    JsonNode json = mapper.readTree(r.body().string());
+                                    for (JsonNode v : json.path("data")) {
+                                        long views = v.path("views").asLong(0);
+                                        long likes = v.path("likes").path("summary").path("total_count").asLong(0);
+                                        long coms  = v.path("comments").path("summary").path("total_count").asLong(0);
+                                        String desc = v.path("description").asText("");
+                                        String fbId = v.path("id").asText("");
+                                        ObjectNode vn = mapper.createObjectNode();
+                                        vn.put("id", fbId);
+                                        vn.put("title", desc.length() > 80 ? desc.substring(0, 80) : desc);
+                                        vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                        vn.put("at", v.path("created_time").asText(""));
+                                        vn.put("url", "https://www.facebook.com/watch?v=" + fbId);
+                                        vn.put("source", fbIdToSource.getOrDefault(fbId, ""));
+                                        String fbPic = v.path("picture").asText("");
+                                        if (!fbPic.isEmpty()) vn.put("thumb", fbPic);
+                                        videos.add(vn); totViews += views; totLikes += likes;
+                                    }
+                                    nextUrl = json.path("paging").path("next").asText(null);
+                                    if (nextUrl != null && nextUrl.isEmpty()) nextUrl = null;
                                 }
                             }
                             List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
@@ -928,11 +1078,16 @@ public class DashboardMain {
                             ObjectNode wn = mapper.createObjectNode();
                             wn.put("workerId", wid); wn.put("workerName", wname);
                             try (okhttp3.Response r = http.newCall(req).execute()) {
-                                JsonNode json = mapper.readTree(r.body().string());
+                                String body = r.body().string();
+                                JsonNode json = mapper.readTree(body);
+                                if (json.has("error")) {
+                                    System.out.println("[Instagram/" + wid + "] API error: " + json.path("error").path("message").asText(body));
+                                }
                                 long fc = json.path("followers_count").asLong(-1);
                                 wn.put("followerCount", fc);
                                 String uname = json.path("username").asText("");
                                 if (!uname.isEmpty()) wn.put("username", uname);
+                                System.out.println("[Instagram/" + wid + "] followers_count=" + fc + " username=" + uname);
                             }
                             wn.set("videos", mapper.createArrayNode());
                             igList.add(wn);
@@ -962,31 +1117,40 @@ public class DashboardMain {
                                     dmFollowers = mapper.readTree(meR.body().string()).path("followers_total").asLong(-1);
                                 }
                             } catch (Exception ignored) {}
-                            okhttp3.Request req = new okhttp3.Request.Builder()
-                                .url("https://api.dailymotion.com/me/videos?fields=id,title,views_total,likes_total,comments_total,created_time,thumbnail_360_url,tags&limit=50&access_token=" + dmAccess)
-                                .get().build();
                             ObjectNode wn = mapper.createObjectNode();
                             wn.put("workerId", wid); wn.put("workerName", wname);
                             ArrayNode videos = mapper.createArrayNode();
                             long totViews = 0, totLikes = 0;
-                            try (okhttp3.Response r = http.newCall(req).execute()) {
-                                JsonNode json = mapper.readTree(r.body().string());
-                                for (JsonNode v : json.path("list")) {
-                                    long views = v.path("views_total").asLong(0);
-                                    long likes = v.path("likes_total").asLong(0);
-                                    long coms  = v.path("comments_total").asLong(0);
-                                    ObjectNode vn = mapper.createObjectNode();
-                                    vn.put("id", v.path("id").asText(""));
-                                    vn.put("title", v.path("title").asText(""));
-                                    vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
-                                    long dmTs = v.path("created_time").asLong(0);
-                                    vn.put("at", dmTs > 0 ? java.time.Instant.ofEpochSecond(dmTs).toString() : "");
-                                    vn.put("url", "https://www.dailymotion.com/video/" + v.path("id").asText(""));
-                                    String dmThumb = v.path("thumbnail_360_url").asText("");
-                                    if (!dmThumb.isEmpty()) vn.put("thumb", dmThumb);
-                                    JsonNode dmTags = v.path("tags");
-                                    if (dmTags.isArray()) vn.set("tags", dmTags);
-                                    videos.add(vn); totViews += views; totLikes += likes;
+                            // Paginate through ALL videos via page param
+                            int dmPage = 1;
+                            boolean dmHasMore = true;
+                            while (dmHasMore) {
+                                okhttp3.Request req = new okhttp3.Request.Builder()
+                                    .url("https://api.dailymotion.com/me/videos?fields=id,title,views_total,likes_total,comments_total,created_time,thumbnail_360_url,tags&limit=100&page=" + dmPage + "&access_token=" + dmAccess)
+                                    .get().build();
+                                try (okhttp3.Response r = http.newCall(req).execute()) {
+                                    JsonNode json = mapper.readTree(r.body().string());
+                                    JsonNode list = json.path("list");
+                                    if (!list.isArray() || list.size() == 0) { dmHasMore = false; break; }
+                                    for (JsonNode v : list) {
+                                        long views = v.path("views_total").asLong(0);
+                                        long likes = v.path("likes_total").asLong(0);
+                                        long coms  = v.path("comments_total").asLong(0);
+                                        ObjectNode vn = mapper.createObjectNode();
+                                        vn.put("id", v.path("id").asText(""));
+                                        vn.put("title", v.path("title").asText(""));
+                                        vn.put("views", views); vn.put("likes", likes); vn.put("comments", coms);
+                                        long dmTs = v.path("created_time").asLong(0);
+                                        vn.put("at", dmTs > 0 ? java.time.Instant.ofEpochSecond(dmTs).toString() : "");
+                                        vn.put("url", "https://www.dailymotion.com/video/" + v.path("id").asText(""));
+                                        String dmThumb = v.path("thumbnail_360_url").asText("");
+                                        if (!dmThumb.isEmpty()) vn.put("thumb", dmThumb);
+                                        JsonNode dmTags = v.path("tags");
+                                        if (dmTags.isArray()) vn.set("tags", dmTags);
+                                        videos.add(vn); totViews += views; totLikes += likes;
+                                    }
+                                    dmHasMore = json.path("has_more").asBoolean(false);
+                                    dmPage++;
                                 }
                             }
                             List<JsonNode> sorted = new ArrayList<>(); videos.forEach(sorted::add);
@@ -1160,7 +1324,7 @@ public class DashboardMain {
     // ── HTML Dashboard ────────────────────────────────────────────────────
 
     private static String dashboardHtml() {
-        return dashHtml1() + dashHtml2() + dashHtml3();
+        return dashHtml1() + dashHtml1b() + dashHtml2() + dashHtml3();
     }
 
     private static String dashHtml1() {
@@ -1519,7 +1683,7 @@ tr:hover td { background: #111122; }
 
   <!-- Uploads tab -->
   <div class="panel" id="tab-uploads">
-    <table><thead><tr><th></th><th>Platform</th><th>Title</th><th>Time</th></tr></thead>
+    <table><thead><tr><th></th><th>Worker</th><th>Platform</th><th>Title</th><th>File</th><th>Time</th></tr></thead>
     <tbody id="uploads-body"></tbody></table>
   </div>
 
@@ -1531,7 +1695,7 @@ tr:hover td { background: #111122; }
       <div class="pstat"><b id="pool-partial">-</b><s>partial</s></div>
       <div class="pstat"><b id="pool-done">-</b><s>fully uploaded</s></div>
     </div>
-    <table><thead><tr><th></th><th>Source</th><th>Author</th><th>Title</th><th>⏱</th><th>👁 Views</th><th>❤️ Likes</th><th>Size</th><th>Uploaded to</th></tr></thead>
+    <table><thead><tr><th></th><th>Source</th><th>Author</th><th>Title</th><th>⏱</th><th>👁 Views</th><th>❤️ Likes</th><th>Size</th><th>Downloaded</th><th>Uploaded to</th></tr></thead>
     <tbody id="pool-body"></tbody></table>
   </div>
 
@@ -1876,8 +2040,9 @@ async function stopAll()         { await api('/api/run/stop'); loadWorkers(); }
 async function loadUploads() {
   const data = await api('/api/uploads');
   if (!data) return;
+  const NICHE_COLOR = {cricket:'#1e88e5', bhojpuri:'#e91e8c', cursed:'#7c4dff', comedy:'#f57c00'};
   document.getElementById('uploads-body').innerHTML = data.flatMap(g => [
-    `<tr><td colspan="4" class="date-hdr">📅 ${g.date}</td></tr>`,
+    `<tr><td colspan="6" class="date-hdr">📅 ${g.date}</td></tr>`,
     ...(g.uploads||[]).map(u => {
       const cfg      = PLAT[u.platform];
       const srcThumb = u.thumbnailUrl || uploadThumb(u.platform, u.url);
@@ -1887,14 +2052,23 @@ async function loadUploads() {
       const tags    = (u.hashtags||'').trim();
       const desc    = (u.description||'').trim();
       const srcHtml = u.source ? `<span class="src-badge src-${u.source}">${u.source}</span>` : '';
+      const nicheCol = NICHE_COLOR[u.niche] || '#888';
+      const workerHtml = u.workerName
+        ? `<div style="font-size:.78rem;font-weight:600;color:#ccc">${esc(u.workerName)}</div>
+           ${u.niche ? `<div style="font-size:.65rem;color:${nicheCol};text-transform:uppercase;letter-spacing:.04em">${esc(u.niche)}</div>` : ''}
+           <div style="font-size:.62rem;color:#444">${esc(u.workerId||'')}</div>`
+        : '';
+      const shortFile = (u.videoFile||'').replace(/^.*[\\/]/, '').substring(0,30);
       return `<tr>
         <td style="padding:6px 10px">${img}</td>
+        <td style="white-space:nowrap">${workerHtml}</td>
         <td>${platTag(u.platform)}${srcHtml}</td>
         <td>
           <div style="font-size:.82rem">${esc(u.title)}</div>
           ${desc ? `<div style="font-size:.68rem;color:#555;margin-top:2px">${esc(desc.substring(0,120))}${desc.length>120?'\u2026':''}</div>` : ''}
           ${tags ? `<div style="font-size:.65rem;color:#4caf50;margin-top:2px">${esc(tags)}</div>` : ''}
         </td>
+        <td style="font-size:.62rem;color:#444;white-space:nowrap;max-width:120px;overflow:hidden;text-overflow:ellipsis" title="${esc(u.videoFile||'')}">${esc(shortFile)}</td>
         <td style="font-size:.7rem;color:#555;white-space:nowrap">${fmt(u.uploadedAt)}</td>
       </tr>`;
     })
@@ -1903,8 +2077,14 @@ async function loadUploads() {
 
 // ── Pool ──────────────────────────────────────────────────────────────
 async function loadPool() {
-  const data = await api('/api/downloads');
-  if (!data) return;
+  const raw = await api('/api/downloads');
+  if (!raw) return;
+  // Sort latest downloaded first
+  const data = raw.slice().sort((a, b) => {
+    const da = (a.downloadedAt||'').substring(0,10), db = (b.downloadedAt||'').substring(0,10);
+    if (db !== da) return db.localeCompare(da);
+    return (b.views||0) - (a.views||0);
+  });
   const onDisk  = data.filter(d => d.onDisk);
   const fresh   = onDisk.filter(d => !d.uploadedTo?.length);
   const partial = onDisk.filter(d => d.uploadedTo?.length > 0 && d.uploadedTo.length < 4);
@@ -1937,6 +2117,7 @@ async function loadPool() {
       <td style="font-weight:600;color:#64b5f6">${d.views > 0 ? fmtNum(d.views) : '—'}</td>
       <td style="color:#ef9a9a">${d.likes > 0 ? fmtNum(d.likes) : '—'}</td>
       <td style="font-size:.72rem;color:#666">${sizeTxt}</td>
+      <td style="font-size:.68rem;color:#888;white-space:nowrap">${d.downloadedAt ? fmt(d.downloadedAt) : '—'}</td>
       <td>${(d.uploadedTo||[]).map(u=>platTag(u.platform)).join('')}</td>
     </tr>`;
   }).join('');
@@ -2059,8 +2240,24 @@ const CHART_GRID = '#2d2d52';
 const CHART_LBL  = '#9999bb';
 const CHART_TTL  = '#d0d0f0';
 
+function showChartTip(e, text) {
+  let tip = document.getElementById('_chart_tip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.id = '_chart_tip';
+    tip.style.cssText = 'position:fixed;background:#1a1a35;color:#d0d0f0;border:1px solid #4a4a7a;border-radius:5px;padding:4px 10px;font-size:.78rem;font-family:monospace;pointer-events:none;z-index:9999;box-shadow:0 2px 8px #0008;display:none';
+    document.body.appendChild(tip);
+    document.addEventListener('click', ev => { if (!ev.target.dataset.tip) tip.style.display='none'; });
+  }
+  tip.textContent = text;
+  tip.style.display = 'block';
+  tip.style.left = (e.clientX + 14) + 'px';
+  tip.style.top  = (e.clientY - 32) + 'px';
+  e.stopPropagation();
+}
+
 function chartWrap(title, svgBody, W, H) {
-  return `<div style="background:${CHART_BG};border-radius:8px;padding:14px 16px">
+  return `<div style="background:${CHART_BG};border-radius:8px;padding:14px 16px;position:relative">
     <div style="font-size:.78rem;font-weight:700;color:${CHART_TTL};letter-spacing:.05em;margin-bottom:10px">${title}</div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;overflow:visible">${svgBody}</svg>
   </div>`;
@@ -2096,13 +2293,16 @@ function svgCumulativeViews(vids, color) {
   const xLabels = days.filter((_,i)=>i%skip===0||i===n-1).map((d,_,__,i=days.indexOf(d))=>
     `<text x="${cx(i)}" y="${H-4}" text-anchor="middle" font-size="10" fill="${CHART_LBL}">${d.substring(5)}</text>`
   ).join('');
+  // Clickable dots at each data point
+  const clickDots = cumVals.map((_,i)=>
+    `<circle cx="${cx(i)}" cy="${cy(cumVals[i])}" r="5" fill="${color}" stroke="${CHART_BG}" stroke-width="1.5" style="cursor:pointer" data-tip="1" onclick="showChartTip(event,'${days[i]}: ${fmtNum(cumVals[i])} cumulative views')"><title>${days[i]}: ${fmtNum(cumVals[i])}</title></circle>`
+  ).join('');
   // Milestone dot at end
-  const endDot = `<circle cx="${cx(n-1)}" cy="${cy(maxV)}" r="4" fill="${color}" stroke="${CHART_BG}" stroke-width="2"/>
-    <text x="${cx(n-1)+7}" y="${cy(maxV)+4}" font-size="10" fill="${color}" font-weight="700">${fmtNum(maxV)}</text>`;
+  const endDot = `<text x="${cx(n-1)+7}" y="${cy(maxV)+4}" font-size="10" fill="${color}" font-weight="700">${fmtNum(maxV)}</text>`;
   const body = yTicks
     + `<polygon points="${areaPts}" fill="${color}" opacity=".15"/>`
     + `<polyline points="${linePts}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round"/>`
-    + endDot + xLabels;
+    + clickDots + endDot + xLabels;
   return chartWrap('CUMULATIVE VIEWS', body, W, H);
 }
 
@@ -2134,7 +2334,7 @@ function svgDateVsViews(vids, color) {
     `<text x="${cx(i)}" y="${H-4}" text-anchor="middle" font-size="10" fill="${CHART_LBL}">${d.substring(5)}</text>`
   ).join('');
   const dots = days.map((d,i)=>
-    `<circle cx="${cx(i)}" cy="${cy(vals[i])}" r="3" fill="${color}" stroke="${CHART_BG}" stroke-width="1.5"><title>${d}: ${fmtNum(vals[i])}</title></circle>`
+    `<circle cx="${cx(i)}" cy="${cy(vals[i])}" r="5" fill="${color}" stroke="${CHART_BG}" stroke-width="1.5" style="cursor:pointer" data-tip="1" onclick="showChartTip(event,'${d}: ${fmtNum(vals[i])} views')"><title>${d}: ${fmtNum(vals[i])}</title></circle>`
   ).join('');
   const body = yTicks
     + `<polygon points="${areaPts}" fill="${color}" opacity=".18"/>`
@@ -2143,6 +2343,93 @@ function svgDateVsViews(vids, color) {
   return chartWrap('VIEWS TREND (DATE)', body, W, H);
 }
 
+""";
+    }
+
+    private static String dashHtml1b() {
+        return """
+
+// ── Additional SVG Charts ─────────────────────────────────────────────
+
+// Subscriber progress gauge (SVG arc)
+function svgSubGauge(current, goal, color) {
+  const pct = Math.min(1, current / goal);
+  const W = 200, H = 120;
+  const cx = W/2, cy = 105, r = 80;
+  // Arc from 180deg to 0deg (bottom half circle)
+  const startAngle = Math.PI, endAngle = 0;
+  const sweepAngle = Math.PI * pct;
+  const x1 = cx + r * Math.cos(startAngle), y1 = cy + r * Math.sin(startAngle);
+  const x2 = cx + r * Math.cos(startAngle + sweepAngle), y2 = cy + r * Math.sin(startAngle + sweepAngle);
+  const largeArc = pct > 0.5 ? 1 : 0;
+  const bgX2 = cx + r * Math.cos(endAngle), bgY2 = cy + r * Math.sin(endAngle);
+  const body = `
+    <path d="M ${x1} ${y1} A ${r} ${r} 0 1 1 ${bgX2} ${bgY2}" fill="none" stroke="#1e1e3a" stroke-width="14" stroke-linecap="round"/>
+    ${pct > 0 ? `<path d="M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2}" fill="none" stroke="${color}" stroke-width="14" stroke-linecap="round"/>` : ''}
+    <text x="${cx}" y="${cy - 22}" text-anchor="middle" font-size="26" font-weight="800" fill="${pct >= 1 ? '#4caf50' : color}" font-family="monospace">${fmtNum(current)}</text>
+    <text x="${cx}" y="${cy - 6}" text-anchor="middle" font-size="11" fill="#888" font-family="monospace">/ ${fmtNum(goal)} subs</text>
+    <text x="${cx}" y="${cy + 10}" text-anchor="middle" font-size="11" fill="${pct >= 1 ? '#4caf50' : '#aaa'}" font-family="monospace">${Math.round(pct * 100)}% to YPP</text>
+  `;
+  return chartWrap('SUBSCRIBERS — YPP GOAL', body, W, H);
+}
+
+// Horizontal bar chart: top N videos by views
+function svgTopVideos(vids, color, topN = 8) {
+  const top = [...vids].sort((a,b)=>(b.views||0)-(a.views||0)).slice(0, topN);
+  if (!top.length) return '';
+  const maxV = Math.max(1, top[0].views || 0);
+  const rowH = 18, pad = 6, labelW = 120, W = 420, H = top.length * rowH + pad * 2;
+  const barW = W - labelW - 55;
+  const rows = top.map((v, i) => {
+    const bw = Math.max(2, Math.round((v.views||0) / maxV * barW));
+    const y = pad + i * rowH;
+    const label = (v.title || v.id || '').substring(0, 16);
+    const badge = v.isShort
+      ? `<text x="${labelW - 2}" y="${y + 12}" text-anchor="end" font-size="7" fill="#ff6d00" font-family="monospace">S</text>`
+      : `<text x="${labelW - 2}" y="${y + 12}" text-anchor="end" font-size="7" fill="#555" font-family="monospace">V</text>`;
+    return `
+      <text x="${labelW - 7}" y="${y + 12}" text-anchor="end" font-size="9" fill="${CHART_LBL}" font-family="monospace">${esc(label)}</text>
+      ${badge}
+      <rect x="${labelW}" y="${y + 2}" width="${bw}" height="13" rx="2" fill="${color}" opacity="${i === 0 ? 1 : Math.max(0.35, 0.9 - i * 0.06)}"/>
+      <text x="${labelW + bw + 4}" y="${y + 12}" font-size="9" fill="${color}" font-family="monospace" font-weight="700">${fmtNum(v.views||0)}</text>
+    `;
+  }).join('');
+  const body = rows;
+  return chartWrap(`TOP ${top.length} VIDEOS BY VIEWS`, body, W, H);
+}
+
+// Shorts vs Videos comparison (2 grouped bars)
+function svgShortsVsVideos(vids, color) {
+  const shorts = vids.filter(v => v.isShort === true);
+  const videos = vids.filter(v => v.isShort === false);
+  if (!shorts.length && !videos.length) return '';
+  const avgS = shorts.length ? Math.round(shorts.reduce((s,v)=>s+(v.views||0),0)/shorts.length) : 0;
+  const avgV = videos.length ? Math.round(videos.reduce((s,v)=>s+(v.views||0),0)/videos.length) : 0;
+  const totS = shorts.reduce((s,v)=>s+(v.views||0),0);
+  const totV = videos.reduce((s,v)=>s+(v.views||0),0);
+  const maxAvg = Math.max(avgS, avgV, 1);
+  const W = 420, H = 130, PL = 10, PB = 40, PT = 12, PR = 10;
+  const cW = W - PL - PR, cH = H - PB - PT;
+  const bW = Math.round(cW * 0.28), gap = Math.round(cW * 0.14);
+  const cx1 = PL + Math.round(cW * 0.22), cx2 = PL + Math.round(cW * 0.62);
+  const h1 = Math.round(avgS / maxAvg * cH), h2 = Math.round(avgV / maxAvg * cH);
+  const y1 = PT + cH - h1, y2 = PT + cH - h2;
+  const baseY = PT + cH;
+  const body = `
+    <line x1="${PL}" y1="${PT}" x2="${PL}" y2="${baseY}" stroke="${CHART_GRID}" stroke-width="1"/>
+    <line x1="${PL}" y1="${baseY}" x2="${W - PR}" y2="${baseY}" stroke="${CHART_GRID}" stroke-width="1"/>
+    ${h1 > 0 ? `<rect x="${cx1 - bW/2}" y="${y1}" width="${bW}" height="${h1}" rx="4" fill="${color}" opacity=".9"/>` : ''}
+    ${h2 > 0 ? `<rect x="${cx2 - bW/2}" y="${y2}" width="${bW}" height="${h2}" rx="4" fill="${color}" opacity=".5"/>` : ''}
+    <text x="${cx1}" y="${y1 - 5}" text-anchor="middle" font-size="11" fill="${color}" font-weight="700" font-family="monospace">${fmtNum(avgS)}</text>
+    <text x="${cx2}" y="${y2 - 5}" text-anchor="middle" font-size="11" fill="${color}" font-weight="700" font-family="monospace">${fmtNum(avgV)}</text>
+    <text x="${cx1}" y="${baseY + 14}" text-anchor="middle" font-size="11" fill="${CHART_LBL}" font-family="monospace">Shorts (${shorts.length})</text>
+    <text x="${cx2}" y="${baseY + 14}" text-anchor="middle" font-size="11" fill="${CHART_LBL}" font-family="monospace">Videos (${videos.length})</text>
+    <text x="${cx1}" y="${baseY + 26}" text-anchor="middle" font-size="10" fill="#888" font-family="monospace">${fmtNum(totS)} total</text>
+    <text x="${cx2}" y="${baseY + 26}" text-anchor="middle" font-size="10" fill="#888" font-family="monospace">${fmtNum(totV)} total</text>
+    <text x="${W/2}" y="${baseY + 38}" text-anchor="middle" font-size="9" fill="#666" font-family="monospace">avg views per video</text>
+  `;
+  return chartWrap('SHORTS vs VIDEOS', body, W, H);
+}
 
 // ── Platform Stats ────────────────────────────────────────────────────
 const WORKER_COLORS = ['#e94560','#2196f3','#ff9800','#9c27b0','#4caf50','#00bcd4'];
@@ -2471,18 +2758,21 @@ function buildPlatDetail(plat, data) {
   if (!hasVids) return goalSection
     + `<div style="color:#888;font-size:.82rem;text-align:center;padding:20px 0">No video analytics for this platform</div>`;
 
-  // Stats bar
+  // Stats bar — add subscribers + video count for YouTube
+  const totSubs = plat === 'yt' ? workers.reduce((s,w)=>{ const v=w.subscriberCount??-1; return v>=0?s+v:s; }, 0) : -1;
+  const totVidCount = plat === 'yt' ? workers.reduce((s,w)=>s+(w.videoCount||0), 0) : 0;
   const statCells = [
+    ...(totSubs >= 0 ? [{v:fmtNum(totSubs), l:'Subscribers', c:color}] : []),
     {v:fmtNum(totViews),   l:'Total Views',  c:color},
     {v:fmtNum(totLikes),   l:'Total Likes',  c:'#ccc'},
     {v:fmtNum(totComs),    l:'Comments',     c:'#aaa'},
     {v:fmtNum(avgViews),   l:'Avg/Video',    c:color},
     {v:engRate,            l:'Eng Rate',      c:'#ccc'},
-    {v:String(allVids.length),l:'Videos',    c:'#aaa'},
+    {v:String(allVids.length||(totVidCount||'')),l:'Videos',    c:'#aaa'},
   ];
   const statsHtml = `<div style="display:flex;flex-wrap:wrap;background:#111122;border-radius:8px;overflow:hidden;margin-bottom:20px">
     ${statCells.map((s,i)=>`<div style="flex:1;min-width:80px;padding:13px 15px${i<statCells.length-1?';border-right:1px solid #1a1a38':''}">
-      <div style="font-size:1.45rem;font-weight:800;color:${s.c};line-height:1;margin-bottom:3px">${s.v}</div>
+      <div style="font-size:1.05rem;font-weight:800;color:${s.c};line-height:1;margin-bottom:3px">${s.v}</div>
       <div style="font-size:.72rem;color:#888;text-transform:uppercase;letter-spacing:.05em">${s.l}</div>
     </div>`).join('')}
   </div>`;
@@ -2495,16 +2785,29 @@ function buildPlatDetail(plat, data) {
     const thumb = v.thumb
       ? `<a href="${v.url||'#'}" target="_blank" style="flex-shrink:0"><img src="${v.thumb}" style="width:90px;height:51px;object-fit:cover;border-radius:5px;display:block"></a>`
       : `<a href="${v.url||'#'}" target="_blank" style="flex-shrink:0"><div style="width:90px;height:51px;background:#1a1a38;border-radius:5px;display:flex;align-items:center;justify-content:center"><img src="${FAVICON}${icon}" width="20" height="20" style="opacity:.3"></div></a>`;
+    const dateStr = v.at ? v.at.substring(0,10) : '';
+    const tags = Array.isArray(v.tags) ? v.tags.slice(0,6).map(t=>`<span style="background:#12122a;color:#888;border-radius:3px;padding:1px 5px;font-size:.68rem">#${esc(t.replace(/^#/,''))}</span>`).join('') : '';
+    const SRC_ICON = {tiktok:'tiktok.com',dailymotion:'dailymotion.com',bluesky:'bsky.app',reddit:'reddit.com',instagram:'instagram.com'};
+    const SRC_LBL  = {tiktok:'TikTok',dailymotion:'Dailymotion',bluesky:'Bluesky',reddit:'Reddit',instagram:'Instagram'};
+    const srcKey   = v.source||'';
+    const srcBadge = srcKey && srcKey !== 'unknown'
+      ? SRC_ICON[srcKey]
+        ? `<span style="display:inline-flex;align-items:center;gap:3px;background:#12122a;border-radius:3px;padding:1px 5px;font-size:.68rem;color:#aaa"><img src="${FAVICON}${SRC_ICON[srcKey]}" width="10" height="10" style="border-radius:2px">${SRC_LBL[srcKey]}</span>`
+        : `<span style="background:#12122a;border-radius:3px;padding:1px 5px;font-size:.68rem;color:#888">${esc(srcKey)}</span>`
+      : '';
     return `<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #0f0f20">
       <div style="font-size:.85rem;font-weight:800;color:#555;width:18px;flex-shrink:0;text-align:right;padding-top:6px">${i+1}</div>
       ${thumb}
       <div style="flex:1;min-width:0">
-        <div style="font-size:.82rem;color:#eee;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-bottom:5px" title="${esc(v.title||v.id)}">${esc((v.title||v.id||'').substring(0,52))}</div>
-        <div style="display:flex;gap:14px;font-size:.75rem;margin-bottom:5px">
+        <div style="font-size:.82rem;color:#eee;font-weight:600;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-bottom:4px" title="${esc(v.title||v.id)}">${esc((v.title||v.id||'').substring(0,60))}</div>
+        <div style="display:flex;gap:8px;font-size:.75rem;margin-bottom:4px;align-items:center;flex-wrap:wrap">
           <span style="color:${color};font-weight:700">${fmtNum(v.views||0)} views</span>
           <span style="color:#aaa">${fmtNum(v.likes||0)} likes</span>
-          ${(v.comments||0)>0?`<span style="color:#888">${fmtNum(v.comments)} comments</span>`:''}
+          ${(v.comments||0)>0?`<span style="color:#888">${fmtNum(v.comments)} cmts</span>`:''}
+          ${srcBadge}
+          ${dateStr?`<span style="color:#555;margin-left:auto">${dateStr}</span>`:''}
         </div>
+        ${tags?`<div style="display:flex;flex-wrap:wrap;gap:3px;margin-bottom:4px">${tags}</div>`:''}
         <div style="background:#0a0a1a;border-radius:2px;height:3px;overflow:hidden">
           <div style="height:100%;width:${pct}%;background:${color}"></div>
         </div>
@@ -2581,7 +2884,18 @@ function buildPlatDetail(plat, data) {
   const _c1 = svgCumulativeViews(allVids, color), _c2 = svgDateVsViews(allVids, color);
   const chartsHtml = (_c1||_c2 ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:20px 0 14px">${_c1}${_c2}</div>` : '');
 
-  return goalSection + statsHtml + chartsHtml
+  // YouTube-specific charts: subscriber gauge, top videos bar, shorts vs videos
+  let ytChartsHtml = '';
+  if (plat === 'yt') {
+    const totSubs = workers.reduce((s,w)=>{ const v=w.subscriberCount??-1; return v>=0?s+v:s; }, 0);
+    const gauge   = totSubs >= 0 ? svgSubGauge(totSubs, 1000, color) : '';
+    const row1 = gauge
+      ? `<div style="width:200px;margin-bottom:14px">${gauge}</div>`
+      : '';
+    ytChartsHtml = row1;
+  }
+
+  return goalSection + statsHtml + chartsHtml + ytChartsHtml
     + `<div style="display:grid;grid-template-columns:3fr 2fr;gap:28px">
         <div>
           <div style="font-size:.8rem;font-weight:700;color:#999;letter-spacing:.06em;margin-bottom:2px">TOP VIDEOS (${allVids.length} tracked)</div>
@@ -2669,8 +2983,11 @@ async function loadPerformance() {
       const maxViews = Math.max(1, ...w.videos.map(v => v.views || 0));
       const cards = w.videos.slice(0, 10).map(v => {
         const vPct = Math.round((v.views || 0) / maxViews * 100);
+        const thumbEl = v.thumb
+          ? `<a href="${v.url}" target="_blank"><img class="live-video-thumb" src="${v.thumb}" loading="lazy" onerror="this.style.display='none'"></a>`
+          : `<div class="live-video-thumb-ph"><img src="${FAVICON}facebook.com" width="24" height="24" style="opacity:.35"></div>`;
         return `<div class="live-video-card">
-          <div class="live-video-thumb-ph"><img src="${FAVICON}facebook.com" width="24" height="24" style="opacity:.35"></div>
+          ${thumbEl}
           <div class="live-video-title">${esc(v.title || v.id)}</div>
           <div class="live-eng-row">
             <div class="live-eng">👁&nbsp;<b>${fmtNum(v.views)}</b></div>

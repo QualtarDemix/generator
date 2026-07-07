@@ -60,6 +60,19 @@ public class AccountWorker implements Runnable {
         this.pool   = pool;
         this.mapper = mapper;
         this.client = client;
+        // Seed in-memory counter from persisted log so dashboard shows correct total on startup,
+        // not 0 every time the process restarts.
+        try {
+            java.nio.file.Path logPath = java.nio.file.Path.of(config.uploadLogPath());
+            if (java.nio.file.Files.exists(logPath)) {
+                com.fasterxml.jackson.databind.JsonNode log = mapper.readTree(logPath.toFile());
+                int total = 0;
+                for (com.fasterxml.jackson.databind.JsonNode day : log.path("daily"))
+                    for (com.fasterxml.jackson.databind.JsonNode count : day)
+                        total += count.asInt(0);
+                uploadCount.set(total);
+            }
+        } catch (Exception ignored) {}
     }
 
     // ── Public state (read by dashboard / scheduler) ─────────────────────
@@ -112,15 +125,24 @@ public class AccountWorker implements Runnable {
             // Instantiate services from per-worker credentials
             YouTubeUploadService youtube = new YouTubeUploadService(config.youtube().tokenDir(), config.youtube().resolvedSecretsFile());
             if ("bhojpuri".equals(config.niche())) youtube.setDefaultLanguage("hi");
+            youtube.setMadeForKids(false); // never MFK — disables recommendations and comments for adult audiences
+            String ytCategory = AppConfig.NICHE_YOUTUBE_CATEGORY.getOrDefault(
+                    config.niche() != null ? config.niche() : "", "24");
+            youtube.setCategoryId(ytCategory);
 
             FacebookUploadService facebook = (config.facebook() != null && config.facebook().isConfigured())
                     ? new FacebookUploadService(client, mapper,
                             config.facebook().pageId(), config.facebook().userToken())
                     : null;
 
-            InstagramUploadService instagram = (config.instagram() != null && config.instagram().isConfigured())
+            // Instagram Content Publishing API requires the Facebook Page access token, not a separate IG token.
+            // Use the FB page token always; fall back to IG-specific token only if no FB config.
+            String igToken = (config.facebook() != null && config.facebook().isConfigured())
+                    ? config.facebook().userToken()
+                    : (config.instagram() != null ? config.instagram().accessToken() : null);
+            InstagramUploadService instagram = (config.instagram() != null && config.instagram().isConfigured() && igToken != null)
                     ? new InstagramUploadService(client, mapper,
-                            config.instagram().userId(), config.instagram().accessToken())
+                            config.instagram().userId(), igToken)
                     : null;
 
             DailymotionUploadService dailymotion = (config.dailymotion() != null && config.dailymotion().isConfigured())
@@ -169,11 +191,31 @@ public class AccountWorker implements Runnable {
             Map<String, List<String>> runFailures         = new LinkedHashMap<>();
             Map<String, Set<String>>  platformSkipReasons = new LinkedHashMap<>();
 
+            // Build niche keyword list early — needed for the niche-aware pool check below.
+            java.util.List<String> nicheKwsEarly = config.niche() != null && !config.niche().isBlank()
+                ? AppConfig.NICHE_KEYWORDS.getOrDefault(config.niche(), java.util.List.of())
+                : java.util.List.of();
+
+            // Clean up stale files before checking pool size.
+            // cleanOldVideos() was previously only called inside downloadViral(), which only ran
+            // when pool < 3. If the pool stayed above 3 with old files, cleanup never happened
+            // and no fresh content was ever downloaded. Run cleanup unconditionally here first.
+            if (downloadInProgress.compareAndSet(false, true)) {
+                try { Main.cleanOldVideos(); } finally { downloadInProgress.set(false); }
+            }
+
             pool.reload();
 
-            // If pool is low (< 3 videos), trigger a download before attempting uploads.
-            // Only one worker does this at a time (static flag); others wait briefly then re-check.
-            if (pool.availableCount() < 3) {
+            // Trigger download when:
+            //   (a) total pool < 3, OR
+            //   (b) this worker's niche has 0 eligible videos (even if other niches have plenty)
+            // Without (b), off-niche videos in the pool would prevent a download even though
+            // this worker can't claim anything (e.g. 11 yt_trending "Anirudh Ravichander" videos
+            // blocking worker1 from ever seeing new cricket content).
+            int nicheAvail = pool.availableCountForNiche(nicheKwsEarly);
+            System.out.println("[" + config.id() + "] Pool: " + pool.availableCount()
+                    + " total, " + nicheAvail + " niche-eligible");
+            if (pool.availableCount() < 3 || nicheAvail < 1) {
                 if (downloadInProgress.compareAndSet(false, true)) {
                     System.out.println("[" + config.id() + "] Pool empty — triggering download...");
                     status.set(Status.RUNNING);
@@ -186,9 +228,11 @@ public class AccountWorker implements Runnable {
                     }
                     pool.reload();
                 } else {
-                    // Another worker is downloading — wait up to 5 min then re-check
+                    // Another worker is downloading — wait up to 20 min then re-check.
+                    // TikTok Playwright scrape takes 10–15 min; 5-min timeout was too short
+                    // and caused workers 2/3 to bail with an empty pool.
                     System.out.println("[" + config.id() + "] Pool empty, download already in progress — waiting...");
-                    for (int i = 0; i < 60 && downloadInProgress.get() && !stopRequested.get(); i++) {
+                    for (int i = 0; i < 240 && downloadInProgress.get() && !stopRequested.get(); i++) {
                         Thread.sleep(5000);
                     }
                     pool.reload();
@@ -235,6 +279,8 @@ public class AccountWorker implements Runnable {
                     if (tracker.isUploaded(candidate.filename(), platform))       return false;
                     if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
                     if (tracker.hasFailed(candidate.filename(), platform))        return false;
+                    // Cross-worker dedup: skip if ANY other worker already uploaded this file to the same platform
+                    if (isUploadedByAnyOtherWorker(candidate.filename(), platform)) return false;
                     // Niche filter: skip videos whose discoveredVia doesn't match this worker's niche.
                     // Videos with no discoveredVia (pre-Phase-1 downloads) pass through always.
                     if (!nicheKws.isEmpty()) {
@@ -253,26 +299,12 @@ public class AccountWorker implements Runnable {
                     return true;
                 });
 
-                // Pass 2: niche pool dry — fall back to any eligible video so the worker
-                // isn't stuck. Logged clearly so the operator knows niche content is running low.
+                // No fallback — if niche pool is empty, skip this platform.
+                // Uploading wrong-niche content poisons the channel's identity and
+                // confuses the algorithm about what the channel is about.
                 boolean isFallback = false;
                 if (claimed == null && !nicheKws.isEmpty()) {
-                    System.out.println("[" + config.id() + "][" + platform + "] niche pool empty — falling back to any eligible video");
-                    isFallback = true;
-                    claimed = pool.claimEligible(config.id(), candidate -> {
-                        if (candidate.source().equals(platform)) return false;
-                    // Never upload instagram-sourced videos to Facebook or Instagram — Content ID risk
-                    if ("instagram".equals(candidate.source()) &&
-                        (platform.startsWith("facebook") || platform.startsWith("instagram"))) return false;
-                        if (tracker.isUploaded(candidate.filename(), platform))       return false;
-                        if (tracker.isUploadedByPostId(candidate.postId(), platform)) return false;
-                        if (tracker.hasFailed(candidate.filename(), platform))        return false;
-                        int dur = durCache.computeIfAbsent(candidate.filename(), f -> probeDuration(
-                                Path.of(AppConfig.VIRAL_REELS_DIR, candidate.source(), f)));
-                        if (dur > 0 && dur < 30) return false;
-                        if (maxSec != null && dur > 0 && dur > maxSec) return false;
-                        return true;
-                    });
+                    System.out.println("[" + config.id() + "][" + platform + "] niche pool empty — skipping (no fallback)");
                 }
 
                 if (claimed == null) {
@@ -304,6 +336,24 @@ public class AccountWorker implements Runnable {
                     }
                 }
                 HumanizedMeta meta = metaCache.get(metaCacheKey);
+
+                // Title collision check — if this title was already used on this platform,
+                // re-call Groq with higher temperature and the used titles list to force a unique angle.
+                java.util.Set<String> usedTitlesOnPlatform = tracker.getUsedTitles(platform);
+                if (usedTitlesOnPlatform.contains(meta.title().trim().toLowerCase())) {
+                    System.out.println("[" + config.id() + "][" + platform + "] title collision — re-humanizing: " + meta.title());
+                    String origTitle = claimed.metadata().path("title").asText(claimed.postId());
+                    String origDesc  = claimed.metadata().path("description").asText(null);
+                    List<String> origTags = new ArrayList<>();
+                    for (JsonNode ht : claimed.metadata().path("hashtags")) origTags.add(ht.asText());
+                    try {
+                        HumanizedMeta fresh = humanizer.humanize(origTitle, origDesc, origTags,
+                                trendingHashtags, config.niche(), isFallback, usedTitlesOnPlatform);
+                        metaCache.put(metaCacheKey, fresh);
+                        meta = fresh;
+                        System.out.println("[" + config.id() + "][" + platform + "] new title: " + meta.title());
+                    } catch (Exception ignored) {}
+                }
 
                 System.out.println("[" + config.id() + "][" + platform + "] uploading " + claimed.filename());
                 System.out.println("[" + config.id() + "] Title: " + meta.title());
@@ -337,10 +387,25 @@ public class AccountWorker implements Runnable {
                     runSuccesses.computeIfAbsent(platform, k -> new ArrayList<>()).add(meta.title());
                     tracker.logEvent("ok", platform, platform + " → " + url + "  \"" + meta.title() + "\"");
                     System.out.println("[" + config.id() + "][OK] " + platform + " -> " + url);
-                    // Auto-post pinned comment on YouTube uploads
-                    if (platform.startsWith("youtube") && meta.pinnedComment() != null && !meta.pinnedComment().isBlank()) {
+                    // Release the claim so the same video can be used for other platforms
+                    // later in this run or by other workers. The per-platform isUploaded
+                    // checks in the predicate prevent any double-uploading.
+                    pool.release(claimed.filename());
+                    // Auto-set thumbnail + pinned comment on YouTube uploads
+                    if (platform.startsWith("youtube")) {
                         String videoId = YouTubeUploadService.extractVideoId(url);
-                        if (videoId != null) youtube.postComment(videoId, meta.pinnedComment());
+                        if (videoId != null) {
+                            // Set downloaded thumbnail if available
+                            String thumbFile = claimed.metadata().path("thumbnailUrl").asText("");
+                            if (!thumbFile.isEmpty() && !thumbFile.startsWith("http")) {
+                                java.nio.file.Path thumbPath = java.nio.file.Path.of(
+                                    AppConfig.VIRAL_REELS_DIR, claimed.source(), thumbFile);
+                                youtube.setThumbnail(videoId, thumbPath);
+                            }
+                            // Pinned comment
+                            if (meta.pinnedComment() != null && !meta.pinnedComment().isBlank())
+                                youtube.postComment(videoId, meta.pinnedComment());
+                        }
                     }
 
                 } catch (Exception e) {
@@ -367,6 +432,24 @@ public class AccountWorker implements Runnable {
             }
 
             status.set(Status.IDLE);
+
+            // ── If nothing uploaded, pool is fully consumed — download now ─
+            // availableCountForNiche() counts files on disk regardless of upload
+            // status, so it can show "5 niche eligible" when all 5 are already
+            // uploaded to every platform. A run with 0 uploads is the reliable
+            // signal that fresh content is needed.
+            int totalOkEarly = runSuccesses.values().stream().mapToInt(List::size).sum();
+            if (totalOkEarly == 0 && downloadInProgress.compareAndSet(false, true)) {
+                System.out.println("[" + config.id() + "] 0 uploads this run — pool exhausted, triggering download...");
+                new Thread(() -> {
+                    try { Main.downloadViral(); }
+                    catch (Exception e) {
+                        System.out.println("[" + config.id() + "] Background download failed: " + e.getMessage());
+                    } finally {
+                        downloadInProgress.set(false);
+                    }
+                }, "bg-download-" + config.id()).start();
+            }
 
             // ── Run summary ───────────────────────────────────────────────
             int totalFailed = runFailures.values().stream().mapToInt(List::size).sum();
@@ -444,6 +527,33 @@ public class AccountWorker implements Runnable {
 
     // ── Helpers ───────────────────────────────────────────────────────────
 
+    /**
+     * Returns true if any OTHER worker's upload log records this file as already uploaded
+     * to the given platform. Prevents the same source video appearing on multiple channels.
+     */
+    private boolean isUploadedByAnyOtherWorker(String filename, String platform) {
+        // Known worker IDs — check all logs except our own
+        for (String otherId : new String[]{"worker1", "worker2", "worker3"}) {
+            if (otherId.equals(config.id())) continue;
+            java.nio.file.Path logPath = java.nio.file.Path.of("./media/upload_log_" + otherId + ".json");
+            if (!java.nio.file.Files.exists(logPath)) continue;
+            try {
+                com.fasterxml.jackson.databind.JsonNode log = mapper.readTree(logPath.toFile());
+                com.fasterxml.jackson.databind.JsonNode entries = log.path("uploads").path(filename);
+                if (!entries.isArray()) continue;
+                for (com.fasterxml.jackson.databind.JsonNode e : entries) {
+                    String p = e.path("platform").asText("");
+                    if (platform.equals(p)) return true;
+                    // Also check exclusive siblings
+                    java.util.Set<String> excl = OrchestratorMain.SimpleTracker.EXCLUSIVE_PLATFORMS
+                            .getOrDefault(platform, java.util.Set.of());
+                    if (excl.contains(p)) return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
     private static int probeDuration(Path videoPath) {
         try {
             ProcessBuilder pb = new ProcessBuilder(resolveBin("ffprobe"),
@@ -467,4 +577,5 @@ public class AccountWorker implements Runnable {
         }
         return name;
     }
+
 }

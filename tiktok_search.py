@@ -17,7 +17,7 @@ MAX_RETRIES = 2
 def extract_tags(desc: str) -> list[str]:
     return re.findall(r'#(\w+)', desc)
 
-async def search_keyword(api, keyword: str, max_results: int, min_duration: int, max_duration: int, seen: set, keyword_type: str = "fixed") -> list[dict]:
+async def search_keyword(api, keyword: str, max_results: int, min_duration: int, max_duration: int, seen: set, keyword_type: str = "fixed", min_views: int = 100000) -> list[dict]:
     videos = []
     cursor = 0
     per_page = min(30, max_results)
@@ -57,6 +57,9 @@ async def search_keyword(api, keyword: str, max_results: int, min_duration: int,
                 continue
 
             stats  = v.get("stats", {})
+            plays  = stats.get("playCount", 0)
+            if plays > 0 and plays < min_views:
+                continue
             author = v.get("author", {})
             desc   = v.get("desc", "")
             tags   = extract_tags(desc)
@@ -99,6 +102,7 @@ async def main():
     parser.add_argument("--max-per-keyword",  type=int, default=30)
     parser.add_argument("--min-duration",     type=int, default=30)
     parser.add_argument("--max-duration",     type=int, default=90)
+    parser.add_argument("--min-views",        type=int, default=100000)
     args = parser.parse_args()
 
     keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
@@ -114,7 +118,7 @@ async def main():
         await api.create_sessions(ms_tokens=[None], num_sessions=1, sleep_after=3)
 
         for kw, kt in zip(keywords, kw_types):
-            videos = await search_keyword(api, kw, args.max_per_keyword, args.min_duration, args.max_duration, seen, kt)
+            videos = await search_keyword(api, kw, args.max_per_keyword, args.min_duration, args.max_duration, seen, kt, args.min_views)
             for v in videos:
                 print(json.dumps(v, ensure_ascii=False), flush=True)
             print(f"[info] keyword={kw} type={kt} found={len(videos)}", file=sys.stderr)

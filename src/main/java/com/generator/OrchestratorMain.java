@@ -538,7 +538,7 @@ public class OrchestratorMain {
         // Short and a regular video, or as both a Reel and a regular Facebook video).
         // FB and Instagram are both Meta platforms: the same video on both risks cross-platform
         // suppression, so instagram-reel is exclusive with facebook-* within the same worker.
-        private static final Map<String, Set<String>> EXCLUSIVE = Map.of(
+        public static final Map<String, Set<String>> EXCLUSIVE_PLATFORMS = Map.of(
             "youtube-short",  Set.of("youtube-video", "youtube"),
             "youtube-video",  Set.of("youtube-short", "youtube"),
             "facebook-reel",  Set.of("facebook-video", "facebook", "instagram-reel"),
@@ -557,7 +557,7 @@ public class OrchestratorMain {
             JsonNode byPostId = log.path("uploadedPostIds").path(postId);
             if (!byPostId.isArray()) return false;
             String legacy = LEGACY.get(platform);
-            Set<String> exclusives = EXCLUSIVE.getOrDefault(platform, Set.of());
+            Set<String> exclusives = EXCLUSIVE_PLATFORMS.getOrDefault(platform, Set.of());
             for (JsonNode n : byPostId) {
                 String p = n.isTextual() ? n.asText() : n.path("platform").asText();
                 if (p.equals(platform))                 return true;
@@ -571,7 +571,7 @@ public class OrchestratorMain {
             JsonNode uploads = log.path("uploads").path(videoFile);
             if (!uploads.isArray()) return false;
             String legacy = LEGACY.get(platform);
-            Set<String> exclusives = EXCLUSIVE.getOrDefault(platform, Set.of());
+            Set<String> exclusives = EXCLUSIVE_PLATFORMS.getOrDefault(platform, Set.of());
             for (JsonNode n : uploads) {
                 String p = n.isTextual() ? n.asText() : n.path("platform").asText();
                 if (p.equals(platform))                 return true;  // exact match
@@ -605,6 +605,20 @@ public class OrchestratorMain {
                 while (events.size() > 500) events.remove(0);
                 mapper.writerWithDefaultPrettyPrinter().writeValue(logFile.toFile(), log);
             } catch (Exception ignored) {}
+        }
+
+        /** All lowercase titles already uploaded to the given platform — for collision detection. */
+        java.util.Set<String> getUsedTitles(String platform) {
+            java.util.Set<String> titles = new java.util.HashSet<>();
+            log.path("uploads").fields().forEachRemaining(e -> {
+                for (JsonNode entry : e.getValue()) {
+                    if (platform.equals(entry.path("platform").asText(""))) {
+                        String t = entry.path("title").asText("").trim().toLowerCase();
+                        if (!t.isEmpty()) titles.add(t);
+                    }
+                }
+            });
+            return titles;
         }
 
         boolean hasFailed(String videoFile, String platform) {

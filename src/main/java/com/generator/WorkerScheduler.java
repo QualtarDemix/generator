@@ -29,7 +29,10 @@ public class WorkerScheduler {
 
     private static final long BASE_INTERVAL_MS = 2 * 60 * 60 * 1000L; // 2 hours
     private static final long NOISE_MAX_MS      =     5 * 60 * 1000L; // up to 5 min noise
-    private static final long CATCHUP_GAP_MS    =     3 * 60 * 1000L; // ~3 min between catch-up starts
+    // 22-min stagger between catch-up fires — gives worker N-1 enough time to finish
+    // downloading (TikTok Playwright takes 10–15 min) before the next worker starts,
+    // so workers 2 and 3 find a populated pool instead of exiting immediately.
+    private static final long CATCHUP_GAP_MS    =    22 * 60 * 1000L; // ~22 min between catch-up starts
 
     private final List<AccountWorker> workers;
     private final ObjectMapper        mapper;

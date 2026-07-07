@@ -41,6 +41,17 @@ public class VideoProcessor {
      * On any error, returns {@code input} unchanged so the upload can still proceed.
      */
     public static Path process(Path input, String workerId) {
+        return process(input, workerId, null);
+    }
+
+    /**
+     * Process the video for upload with optional narration audio overlay.
+     *
+     * @param narrationAudio if non-null, replaces original audio with narration at full volume;
+     *                       original video audio is ducked to 15% as ambient background.
+     *                       Used for the "cursed" niche where AI-generated narration replaces TikTok audio.
+     */
+    public static Path process(Path input, String workerId, Path narrationAudio) {
         try {
             Files.createDirectories(PROCESSED_DIR);
 
@@ -54,20 +65,25 @@ public class VideoProcessor {
             int     cropY = 10 + RND.nextInt(11); // 10–20 px
 
             Path watermark = resolveAsset(workerId + "_watermark.png", "watermark.png");
-            Path sting     = resolveAsset(workerId + "_sting.mp3",     "sting.mp3");
+            // When narration is provided, skip the brand sting — narration IS the audio track
+            Path sting = narrationAudio != null ? null : resolveAsset(workerId + "_sting.mp3", "sting.mp3");
 
-            // Input index assignments: video=0, watermark=1 (if present), sting=1 or 2
-            int wmIdx    = watermark != null ? 1 : -1;
-            int stingIdx = sting != null ? (watermark != null ? 2 : 1) : -1;
+            // Input index assignments: video=0, narration/watermark/sting shift indices
+            boolean hasNarration = narrationAudio != null && Files.exists(narrationAudio);
+            // Input order: 0=video, 1=narration(if any), then watermark, then sting
+            int narrationIdx = hasNarration ? 1 : -1;
+            int wmIdx        = watermark != null ? (hasNarration ? 2 : 1) : -1;
+            int stingIdx     = sting != null ? (watermark != null ? (hasNarration ? 3 : 2) : (hasNarration ? 2 : 1)) : -1;
 
             List<String> cmd = new ArrayList<>();
             cmd.add(resolveBin("ffmpeg"));
             cmd.add("-y");
             cmd.add("-i"); cmd.add(input.toAbsolutePath().toString());
+            if (hasNarration) { cmd.add("-i"); cmd.add(narrationAudio.toAbsolutePath().toString()); }
             if (watermark != null) { cmd.add("-i"); cmd.add(watermark.toAbsolutePath().toString()); }
             if (sting     != null) { cmd.add("-i"); cmd.add(sting.toAbsolutePath().toString()); }
             cmd.add("-filter_complex");
-            cmd.add(buildFilterComplex(flip, cropX, cropY, watermark != null, sting != null, wmIdx, stingIdx));
+            cmd.add(buildFilterComplex(flip, cropX, cropY, watermark != null, sting != null, hasNarration, wmIdx, stingIdx, narrationIdx));
             cmd.add("-map"); cmd.add("[vout]");
             cmd.add("-map"); cmd.add("[aout]");
             cmd.add("-c:v"); cmd.add("libx264");
@@ -78,8 +94,8 @@ public class VideoProcessor {
             cmd.add("-movflags"); cmd.add("+faststart");
             cmd.add(output.toAbsolutePath().toString());
 
-            System.out.printf("[VideoProcessor/%s] crop=%dpx flip=%s watermark=%s sting=%s → %s%n",
-                    workerId, cropX, flip, watermark != null, sting != null, output.getFileName());
+            System.out.printf("[VideoProcessor/%s] crop=%dpx flip=%s watermark=%s sting=%s narration=%s → %s%n",
+                    workerId, cropX, flip, watermark != null, sting != null, hasNarration, output.getFileName());
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
@@ -124,7 +140,8 @@ public class VideoProcessor {
 
     private static String buildFilterComplex(boolean flip, int cropX, int cropY,
                                              boolean hasWatermark, boolean hasSting,
-                                             int wmIdx, int stingIdx) {
+                                             boolean hasNarration,
+                                             int wmIdx, int stingIdx, int narrationIdx) {
         StringBuilder f = new StringBuilder();
 
         // ── Video: crop → scale → pad → optional flip ──────────────────────
@@ -150,12 +167,19 @@ public class VideoProcessor {
 
         f.append(";\n");
 
-        // ── Audio: optional brand sting mixed at start ──────────────────────
-        if (hasSting) {
+        // ── Audio: narration overlay OR brand sting OR passthrough ──────────
+        if (hasNarration) {
+            // Narration mode (cursed niche): duck original audio to 15%, mix narration at full volume.
+            // Narration is the story — original TikTok audio becomes ambient background.
+            // duration=first = match video length; narration loops if shorter (apad handles silence after).
+            f.append("[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.15[orig_a];\n");
+            f.append("[").append(narrationIdx).append(":a]")
+             .append("aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.0,apad[narr_a];\n");
+            f.append("[orig_a][narr_a]amix=inputs=2:duration=first[aout]");
+        } else if (hasSting) {
             f.append("[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[orig_a];\n");
             f.append("[").append(stingIdx).append(":a]")
              .append("aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[sting_a];\n");
-            // Mix sting at 0.8 weight with original at 1.0; sting is short so it only affects the start
             f.append("[orig_a][sting_a]amix=inputs=2:duration=first:weights=1 0.8[aout]");
         } else {
             f.append("[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]");

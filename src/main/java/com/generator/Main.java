@@ -119,15 +119,10 @@ public class Main {
                 .readTimeout(java.time.Duration.ofSeconds(30))
                 .build();
 
-        // ── YouTube India Trending (shared signal for both sources) ───────
-        System.out.println("=== [0/4] Fetching YouTube India trending topics ===");
-        List<String> ytTopics = new com.generator.service.YouTubeTrendService(mapper).getDailyTopics();
-        System.out.println("[YTTrend] Injecting " + ytTopics.size() + " topic(s) into TikTok + Dailymotion searches.");
-
         // ── TikTok ────────────────────────────────────────────────────────
-        System.out.println("\n=== [1/4] Fetching TikTok candidates ===");
+        System.out.println("\n=== [1/3] Fetching TikTok candidates ===");
         List<VideoPost> tikTokCandidates = new com.generator.download.TikTokApiService(mapper)
-                .getTrendingVideos(ytTopics, 120);
+                .getTrendingVideos(120);
         System.out.println("TikTok total candidates: " + tikTokCandidates.size());
 
         java.util.Set<String> knownTikTok = loadKnownPostIds("tiktok");
@@ -140,9 +135,9 @@ public class Main {
         System.out.println("TikTok — already on disk: " + skippedTikTok + " | new: " + freshTikTok.size());
 
         // ── Dailymotion ───────────────────────────────────────────────────
-        System.out.println("\n=== [2/4] Fetching Dailymotion candidates ===");
+        System.out.println("\n=== [2/3] Fetching Dailymotion candidates ===");
         List<VideoPost> dmCandidates = new com.generator.download.DailymotionApiService(http, mapper)
-                .getTrendingVideos(ytTopics, 60);
+                .getTrendingVideos(60);
         System.out.println("Dailymotion total candidates: " + dmCandidates.size());
 
         java.util.Set<String> knownDM = loadKnownPostIds("dailymotion");
@@ -154,6 +149,14 @@ public class Main {
         }
         System.out.println("Dailymotion — already on disk: " + skippedDM + " | new: " + freshDM.size());
 
+        // ── Drop trending-keyword candidates that match no worker niche ───
+        // yt_trending / trending_today / trending_week keywords can inject off-niche
+        // topics (e.g. "Anirudh Ravichander", "One Name") that no worker can ever claim.
+        // Fixed-keyword videos always pass; only trending ones are filtered.
+        freshTikTok = filterNicheMatchedCandidates(freshTikTok);
+        freshDM     = filterNicheMatchedCandidates(freshDM);
+        System.out.println("After niche filter — TikTok: " + freshTikTok.size() + " | Dailymotion: " + freshDM.size());
+
         // ── Pick top N from each source (already sorted by views) ────────
         // TikTok: 15 — primary source, fast Playwright download
         // Dailymotion: 10 — secondary source, REST API + yt-dlp
@@ -163,7 +166,7 @@ public class Main {
         List<VideoPost> toDownloadTikTok = freshTikTok.subList(0, Math.min(freshTikTok.size(), maxTikTok));
         List<VideoPost> toDownloadDM     = freshDM.subList(0, Math.min(freshDM.size(), maxDM));
 
-        System.out.println("\n=== [3/4] Download queue ===");
+        System.out.println("\n=== [3/3] Download queue ===");
         System.out.println("TikTok → " + toDownloadTikTok.size() + " videos");
         printQueue(toDownloadTikTok);
         System.out.println("Dailymotion → " + toDownloadDM.size() + " videos");
@@ -297,27 +300,92 @@ public class Main {
         return false;
     }
 
-    private static void cleanOldVideos() {
+    /**
+     * Keeps only candidates that match at least one worker niche.
+     * Fixed-keyword videos (type = "fixed") always pass through.
+     * Trending videos (yt_trending / trending_today / trending_week) are kept only if their
+     * discoveredVia keyword contains at least one term from NICHE_KEYWORDS — preventing
+     * off-niche topics (e.g. "Anirudh Ravichander", "One Name") from polluting the pool.
+     */
+    private static List<com.generator.model.VideoPost> filterNicheMatchedCandidates(
+            List<com.generator.model.VideoPost> candidates) {
+        // Flat set of all niche keywords for O(1) lookup
+        java.util.Set<String> allNicheKeywords = new java.util.HashSet<>();
+        for (java.util.List<String> kws : com.generator.config.AppConfig.NICHE_KEYWORDS.values())
+            for (String kw : kws)
+                allNicheKeywords.add(kw.toLowerCase());
+
+        List<com.generator.model.VideoPost> result = new java.util.ArrayList<>();
+        for (com.generator.model.VideoPost v : candidates) {
+            String via = v.getDiscoveredVia() != null ? v.getDiscoveredVia().toLowerCase() : "";
+            // Fixed-keyword videos always kept (already niche-targeted at query time)
+            if (via.contains("[fixed]")) {
+                result.add(v);
+                continue;
+            }
+            // Trending videos: keep only if any niche keyword appears in discoveredVia
+            boolean matched = false;
+            for (String kw : allNicheKeywords) {
+                if (via.contains(kw)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) result.add(v);
+            else System.out.println("[NicheFilter] Dropped off-niche candidate: " + v.getDiscoveredVia()
+                    + " — " + v.getText());
+        }
+        return result;
+    }
+
+    /**
+     * Deletes MP4 + thumbnail files older than 2 days, using downloadedAt from metadata.json.
+     * Metadata records are kept intact so the dashboard shows history and re-downloads are skipped.
+     * Public so AccountWorker can call it unconditionally each run (independent of the download gate).
+     */
+    public static void cleanOldVideos() {
         java.time.Instant cutoff = java.time.Instant.now().minus(2, java.time.temporal.ChronoUnit.DAYS);
         int deleted = 0;
-        for (String source : java.util.List.of("dailymotion", "tiktok", "instagram")) {
+        com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (String source : java.util.List.of("tiktok", "instagram", "dailymotion")) {
             java.nio.file.Path dir = java.nio.file.Path.of(com.generator.config.AppConfig.VIRAL_REELS_DIR, source);
-            if (!java.nio.file.Files.exists(dir)) continue;
-            try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {
-                for (java.nio.file.Path f : files.toList()) {
-                    if (!f.getFileName().toString().endsWith(".mp4")) continue;
+            java.nio.file.Path metaFile = dir.resolve("metadata.json");
+            if (!java.nio.file.Files.exists(metaFile)) continue;
+            try {
+                com.fasterxml.jackson.databind.JsonNode entries = m.readTree(metaFile.toFile());
+                if (!entries.isArray()) continue;
+                for (com.fasterxml.jackson.databind.JsonNode v : entries) {
+                    String downloadedAt = v.path("downloadedAt").asText("");
+                    if (downloadedAt.isEmpty()) continue;
                     try {
-                        java.nio.file.attribute.BasicFileAttributes attrs =
-                            java.nio.file.Files.readAttributes(f, java.nio.file.attribute.BasicFileAttributes.class);
-                        if (attrs.lastModifiedTime().toInstant().isBefore(cutoff)) {
-                            java.nio.file.Files.delete(f);
-                            System.out.println("[Cleanup] Deleted old video: " + f.getFileName());
+                        java.time.Instant ts = java.time.Instant.parse(downloadedAt);
+                        if (ts.isAfter(cutoff)) continue; // still fresh
+                    } catch (Exception ignored) { continue; }
+
+                    // Delete MP4
+                    String file = v.path("downloadedFile").asText("");
+                    if (!file.isEmpty()) {
+                        java.nio.file.Path mp4 = dir.resolve(file);
+                        if (java.nio.file.Files.deleteIfExists(mp4)) {
+                            System.out.println("[Cleanup] Deleted: " + source + "/" + file);
                             deleted++;
                         }
-                    } catch (Exception ignored) {}
+                    }
+                    // Delete thumbnail
+                    String thumb = v.path("thumbnailUrl").asText("");
+                    if (!thumb.isEmpty() && !thumb.startsWith("http")) {
+                        java.nio.file.Files.deleteIfExists(dir.resolve(thumb));
+                    }
+                    // Also try postId_thumb.jpg pattern
+                    String postId = v.path("postId").asText("");
+                    if (!postId.isEmpty()) {
+                        java.nio.file.Files.deleteIfExists(dir.resolve(postId + "_thumb.jpg"));
+                    }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                System.out.println("[Cleanup] Error processing " + source + ": " + e.getMessage());
+            }
         }
-        if (deleted > 0) System.out.println("[Cleanup] Removed " + deleted + " video(s) older than 2 days.");
+        System.out.println("[Cleanup] Removed " + deleted + " video file(s) older than 2 days (metadata kept).");
     }
 }

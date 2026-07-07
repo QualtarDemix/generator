@@ -40,9 +40,9 @@ public class AppConfig {
 
     public static final Map<String, PlatformConfig> PLATFORM_LIMITS = Map.of(
         // YouTube quota = 10K units/day per project (per worker — each has its own GCP project).
-        // videos.insert = 1600 units. 5 Shorts + 1 Video = 9600 units — safe within 10K.
-        "youtube-short",  new PlatformConfig(5,  3),
-        "youtube-video",  new PlatformConfig(2,  1),
+        // videos.insert = 1600 units. 5 Shorts + 2 Videos = 11200 units — slightly over 10K; monitor quota.
+        "youtube-short",  new PlatformConfig(1,  1),
+        "youtube-video",  new PlatformConfig(1,  1),
         "instagram-reel", new PlatformConfig(4,  3),
         "facebook-reel",  new PlatformConfig(4,  3),
         "facebook-video", new PlatformConfig(3,  2),
@@ -83,6 +83,16 @@ public class AppConfig {
     public static final String OKRU_APP_SECRET = com.generator.config.Secrets.get("OKRU_APP_SECRET");   // secret key (application_secret_key)
     public static final String OKRU_TOKEN      = MEDIA_DIR + "/okru_token.json";
 
+    // ── YouTube category IDs per niche ───────────────────────────────────
+    // 10=Music  17=Sports  22=People&Blogs  23=Comedy  24=Entertainment  27=Education
+    public static final java.util.Map<String, String> NICHE_YOUTUBE_CATEGORY = java.util.Map.of(
+        "cricket",  "17",   // Sports
+        "bhojpuri", "10",   // Music
+        "comedy",   "23",   // Comedy
+        "cursed",   "22"    // People & Blogs — paranormal/mystery/folklore
+        // all other niches fall back to "24" (Entertainment) in AccountWorker
+    );
+
     // ── Niche routing — keyword clusters per worker niche ────────────────
     // Used by AccountWorker to match video's discoveredVia against worker's niche.
     // Add more synonyms here as content evolves — the pool claim predicate checks
@@ -90,17 +100,21 @@ public class AppConfig {
     public static final java.util.Map<String, java.util.List<String>> NICHE_KEYWORDS =
         java.util.Map.of(
             "cricket",  java.util.List.of(
-                "cricket", "ipl", "world cup", "dhoni", "virat", "rohit",
-                "t20", "odi", "bcci", "wicket", "stadium", "sports",
-                "football", "fifa", "match", "goal", "score"),
+                "cricket", "ipl", "dhoni", "virat", "virat kohli", "rohit",
+                "rohit sharma", "t20", "odi", "bcci", "wicket",
+                "ipl cricket", "india cricket", "ms dhoni", "kohli"),
             "bhojpuri", java.util.List.of(
                 "bhojpuri", "haryanvi", "haryana", "arkestra", "sapna",
-                "stage show", "folk", "desi", "song", "music", "dance",
-                "bhajan", "gana", "punjab", "punjabi"),
+                "stage show", "bhojpuri stage", "bhojpuri song", "bhojpuri dance",
+                "bhajan", "gana", "haryanvi dance", "haryanvi song"),
+            "cursed",   java.util.List.of(
+                "haunted", "ghost", "paranormal", "mystery", "cursed",
+                "supernatural", "horror", "bhangarh", "folklore", "legend",
+                "mysterious", "unexplained", "dark history", "india horror",
+                "real ghost", "haunted fort", "ghost story"),
             "comedy",   java.util.List.of(
                 "funny", "comedy", "prank", "meme", "laugh", "joke",
-                "fail", "viral", "entertainment", "india funny", "desi comedy",
-                "reaction", "skit", "roast")
+                "fail", "india funny", "desi comedy", "reaction", "skit", "roast")
         );
 
     // ── Topic pool (for original Shorts generator) ────────────────────────

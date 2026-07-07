@@ -189,8 +189,20 @@ public class InstagramUploadService {
     private void killExistingTunnel() {
         try {
             new ProcessBuilder("pkill", "-f", "cloudflared").start().waitFor();
-            Thread.sleep(800);
         } catch (Exception ignored) {}
+        // Also free port 8090 in case a previous HttpServer didn't shut down cleanly
+        try {
+            Process lsof = new ProcessBuilder("lsof", "-ti", ":" + HTTP_PORT).start();
+            String pids = new String(lsof.getInputStream().readAllBytes()).trim();
+            lsof.waitFor();
+            if (!pids.isEmpty()) {
+                for (String pid : pids.split("\\s+")) {
+                    if (!pid.isBlank()) new ProcessBuilder("kill", "-9", pid).start().waitFor();
+                }
+                System.out.println("[Instagram] Freed port " + HTTP_PORT + " (pid " + pids.replace('\n',' ') + ")");
+            }
+        } catch (Exception ignored) {}
+        try { Thread.sleep(800); } catch (Exception ignored) {}
     }
 
     /**

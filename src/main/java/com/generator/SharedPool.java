@@ -119,5 +119,23 @@ public class SharedPool {
     public int claimedCount()   { return claimed.size(); }
     public int totalSize()      { return available.size() + claimed.size(); }
 
+    /**
+     * Count available videos whose discoveredVia contains at least one of the given niche keywords.
+     * Videos with no discoveredVia tag always count (pre-niche downloads).
+     * Returns availableCount() when nicheKeywords is empty.
+     */
+    public int availableCountForNiche(java.util.List<String> nicheKeywords) {
+        if (nicheKeywords == null || nicheKeywords.isEmpty()) return available.size();
+        int count = 0;
+        for (VideoEntry v : available) {
+            String via = v.metadata().path("discoveredVia").asText("").toLowerCase();
+            if (via.isEmpty()) { count++; continue; }
+            for (String kw : nicheKeywords) {
+                if (via.contains(kw.toLowerCase())) { count++; break; }
+            }
+        }
+        return count;
+    }
+
     public String getOwner(String filename) { return claimed.get(filename); }
 }

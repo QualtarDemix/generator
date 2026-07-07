@@ -4,10 +4,11 @@ Automatically downloads trending short videos from multiple sources, humanizes m
 
 ---
 
-## Strategy
+## Strategy History
 
-### Old Strategy — "Views Machine" (before)
+### Phase 1 — "Views Machine" (before Jun 2025)
 
+**What it was:**
 - TikTok only, 4 fixed keywords, no trending signals
 - Raw `.mp4` uploaded as-is — same pixel stream across all 3 workers
 - Workers picked any video regardless of niche — mixed content per channel
@@ -16,11 +17,11 @@ Automatically downloads trending short videos from multiple sources, humanizes m
 
 **Why it failed:**
 - YouTube/Facebook/Instagram use perceptual hashing (pHash). All 3 workers uploading the same raw file = silent throttle across all channels. Videos never escaped the initial test batch.
-- Mixed content = algorithm can't build a channel audience profile. It keeps testing random demographics and never locks in.
+- Mixed content = algorithm can't build a channel audience profile. Keeps testing random demographics and never locks in.
 - No CTA = no subscribe signal. Sub conversion rate: ~0.02–0.05% (1 sub per 2,000–5,000 views).
 
 ```
-Old numbers (estimated):
+Phase 1 numbers (estimated):
   Impressions per Short:     ~1,500
   Views per Short:           ~180
   Sub conversion rate:       0.02–0.05%
@@ -30,88 +31,211 @@ Old numbers (estimated):
 
 ---
 
-### Current Strategy — "Subscriber Fortress" (now live)
+### Phase 2 — "Subscriber Fortress" (Jun 2025)
 
-#### Download phase
+**What changed:**
+- Added Dailymotion as second download source
+- Added YouTube India trending + Google Trends injection as keyword signals
+- Added FFmpeg mutation (random crop/flip/watermark/audio sting) — unique fingerprint per upload, breaks pHash detection
+- Added per-worker niche lock: cricket / bhojpuri+haryanvi / cursed
+- Added per-worker Groq persona with subscriber-conversion title formula and pinned comment
+- Added Instagram, Facebook, Dailymotion upload platforms
+- Upload volume: 5 shorts + 2 videos + 4 IG reels + 4 FB reels + 3 FB videos + 5 DM = 23 per worker/day, 69 total
 
-Three viral signal sources blended in priority order:
+**Issues that emerged:**
+- Workers running only 1 video per session — `pool.release()` never called after successful upload, so each video was permanently locked after first platform
+- Workers running only one at a time — WorkerScheduler catchup gap was 3 min, workers never overlapped properly
+- Pool pollution: Google Trends injected off-niche keywords (Adele, Copa America, Taylor Swift) — contaminating Indian niche content channels
+- Duplicate titles: Groq cursed formula too rigid ("UP ke is gaon mein 2019") — every cursed video got same title
+- Same video uploaded by multiple workers to same platform — no cross-worker dedup
+- Blank/garbage titles: "ehhh", ".", "slow", "0.0" — Groq returning junk on low-quality input
+- Download never re-triggered when pool had files but all were already uploaded
+- Worker3 (Percolator) not uploading at all — stuck waiting for niche pool that was always exhausted
 
-1. **YouTube India trending** — top 25 videos on YouTube India right now → extracts 15 topic strings (most video-platform-specific signal)
-2. **Google Trends** — India + Global real-time (top 3) + weekly (top 2)
-3. **Evergreen fixed keywords** — bhojpuri, haryanvi dance, india cricket, india funny video
+---
 
-Two download sources:
-- **TikTok** — top 15 fresh videos, 30–90s duration filter
-- **Dailymotion** — top 10 fresh videos, 30–90s duration filter
+### Phase 3 — "Niche Lock + Bug Fixes" (Jul 2025)
 
-~25 videos per run. Each tagged with `discoveredVia` for niche routing.
+**Date: 2026-07-05**
 
-#### Upload phase — 3 niche-locked workers
+All issues from Phase 2 fixed. Key changes:
 
-| Worker | Channel | Niche | Keyword cluster |
-|---|---|---|---|
-| worker1 | Media Neutek | Cricket | cricket, ipl, dhoni, virat, sports, football, fifa... |
-| worker2 | Lazy Ninja | Bhojpuri | bhojpuri, haryanvi, dance, arkestra, sapna, folk... |
-| worker3 | Percolator | Comedy | funny, prank, meme, comedy, viral, roast, skit... |
+**Architecture fixes:**
+- `pool.release()` called after every successful upload — video can now be reused across platforms and sessions
+- `availableCountForNiche()` added to SharedPool — counts niche-eligible videos correctly
+- Download re-trigger: if `totalOk == 0` at end of run, background download fires immediately
+- Download wait extended from 60×5s (5 min) to 240×5s (20 min) — enough time for full download cycle
+- WorkerScheduler catchup gap: 3 min → 22 min — workers now properly staggered
 
-Each worker:
-1. Claims a niche-matched video from the shared pool (two-pass: niche first, any video if pool dry)
-2. **FFmpeg mutation** — random 10–20px crop + 50% hflip + watermark overlay (0.75 opacity) + audio sting. Every upload has a unique fingerprint. pHash detection broken.
-3. **Groq rewrite** — curiosity-gap title + emotional trigger in first 5 words + niche CTA ("Subscribe for daily cricket shorts!") + 15 hashtags + pinned comment question. Generic CTA if fallback video.
-4. Uploads to all active platforms
-5. Auto-posts pinned comment on YouTube after upload
+**Content quality fixes:**
+- Removed Google Trends injection entirely — no more off-niche pollution
+- Removed YouTube trending injection — was pulling unrelated viral content
+- Worker2 (Bhojpuri): replaced haryanvi with pure bhojpuri content only
+- `filterNicheMatchedCandidates()` added in Main.java — drops any downloaded video not matching any niche keyword before adding to pool
+- TikTok fixed keywords reduced to 2 per niche, pure and focused:
+  - Cricket: `"virat kohli ipl"`, `"dhoni cricket"`
+  - Bhojpuri: `"bhojpuri"`, `"bhojpuri song"`
+  - Cursed: `"haunted india ghost story"`, `"india paranormal mystery"`
+- Dailymotion evergreen keywords updated to pure bhojpuri only
 
-#### Daily upload volume (per worker × 3 workers)
+**Deduplication fixes:**
+- `isUploadedByAnyOtherWorker()` — checks all other worker upload logs before claiming a video for any platform
+- `EXCLUSIVE_PLATFORMS` map made public — prevents same video on youtube-short AND youtube-video, or facebook + instagram on same worker
+- `getUsedTitles(platform)` in SimpleTracker — tracks all titles used per platform
+- Title collision check: if Groq generates a title already used on that platform, re-humanizes with used titles injected into prompt
+
+**Metadata quality fixes:**
+- `isGarbageTitle()` — detects single short words, numbers-only, blank, emoji-only titles
+- Garbage input titles replaced with `"[niche] viral video"` before sending to Groq
+- Groq output validated: if output is garbage, retries at temperature=1.0
+- `buildUserPrompt()` updated: injects "TITLES ALREADY USED" block into Groq prompt so it generates fresh titles
+
+**YouTube channel fixes:**
+- YouTube upload frequency reduced: 5 shorts + 2 videos → **1 short + 1 video per day per worker**
+- Bhojpuri worker: `setDefaultLanguage("hi")` — signals Hindi-language audience to YouTube
+- All workers: `setMadeForKids(false)` — MFK kills comments and recommendations
+- Channel country set to India (done manually in YouTube Studio for all 3 channels)
+- Channel niche keywords added in YouTube Studio (done manually)
+
+**Infrastructure fixes:**
+- LaunchAgent `com.generator.smartrun.plist` replaced with `com.generator.dashboard.plist`
+- DashboardMain now runs permanently with `KeepAlive=true, RunAtLoad=true`
+- OrchestratorMain no longer revives every hour via cron
+- Dashboard "Run" button triggers pipeline directly via DashboardMain → no external process needed
+
+---
+
+## Current State (2026-07-05)
+
+### Workers
+
+| Worker | Channel | Niche | Upload platforms |
+|--------|---------|-------|-----------------|
+| worker1 | Media Neutek | Cricket | YouTube, Facebook, Dailymotion |
+| worker2 | Lazy Ninja | Bhojpuri | YouTube, Instagram, Facebook, Dailymotion |
+| worker3 | Percolator | Cursed (haunted India) | YouTube, Facebook, Dailymotion |
+
+### Daily Upload Budget
 
 | Platform | Per worker/day | 3 workers total/day |
-|---|---|---|
-| YouTube Short | 5 | 15 |
-| YouTube Video | 2 | 6 |
-| Instagram Reel | 4 | 12 |
+|----------|---------------|---------------------|
+| YouTube Short | 1 | 3 |
+| YouTube Video | 1 | 3 |
+| Instagram Reel | 4 | 4 (worker2 only) |
 | Facebook Reel | 4 | 12 |
 | Facebook Video | 3 | 9 |
 | Dailymotion | 5 | 15 |
-| **Total** | **23** | **69** |
+| **Total** | **~18** | **~46** |
+
+### Download Sources
+
+- **TikTok** — 2 fixed keywords per niche × 3 niches = 6 total searches, top 15 downloaded
+- **Dailymotion** — same 6 niche keywords, top 10 downloaded
+
+No Google Trends. No YouTube trending. Pure niche keywords only.
+
+Each video tagged with `discoveredVia` at download time. Workers only claim niche-matched videos.
+
+### Per-Worker Title Formula
+
+**worker1 — Media Neutek (Cricket):**
+> System persona: "Bold, opinionated cricket analyst who says what nobody else will."
+> Title formula: debate-bait / hot-take format
+> - `"[Bold claim about player or team] | [Cricket keyword]"`
+> Pinned comment: opinion poll ("Do you agree? Drop YES or NO below")
+
+**worker2 — Lazy Ninja (Bhojpuri):**
+> System persona: "Bhojpuri viral content copywriter for UP/Bihar/MP viewers."
+> Title formula: Hindi/Hinglish cultural framing with emotional hooks
+> - Always includes "Bhojpuri" or "भोजपुरी" to lock niche identity
+> Pinned comment: Hindi question that makes viewers tag their village friends
+
+**worker3 — Percolator (Cursed/Horror):**
+> System persona: "Hindi paranormal/horror copywriter — EVERY clip is reframed as a real documented incident."
+> Title formula: location/year specificity + cliffhanger cut-off + "real incident" signal
+> - `"[Location] में [Year] में जो हुआ वो आज तक... | असली घटना"`
+> Pinned comment: fear-amplifying cliffhanger in Hindi
+
+### Subscriber Projections (per worker, ~500K views/month each)
+
+| Worker | Subs/month | 6-month total |
+|--------|-----------|--------------|
+| worker1 (Cricket) | 2,500–4,000 | 15,000–24,000 |
+| worker2 (Bhojpuri) | 1,200–2,100 | 7,200–12,600 |
+| worker3 (Cursed) | 4,000–10,000 | 24,000–60,000 |
+
+**Benchmark:** Khooni Monday (Hindi horror) reached 1M subscribers in year 1 spending ₹28,000 total.
 
 ---
 
-### Before vs Now — Numbers
+## Architecture
 
-| Metric | Before | Now |
-|---|---|---|
-| Download sources | TikTok only | TikTok + Dailymotion |
-| Viral signals | 4 fixed keywords | YouTube trending + Google Trends + evergreen |
-| Duration filter | 5s minimum | 30s minimum (sub-30s gets no distribution) |
-| Videos per run | ~15 | ~25 |
-| Video fingerprint | Identical across all workers | Unique per upload |
-| Channel identity | Mixed — any niche | Locked: cricket / bhojpuri / comedy |
-| Metadata | Generic rewrite | Curiosity-gap title + niche CTA + pinned comment |
-| Platforms | YouTube + Mastodon | YouTube + Instagram + Facebook + Dailymotion |
-| Daily uploads | ~15 | 69 |
-| Impressions per Short | ~1,500 (suppressed) | ~5,000–20,000 (month 1) → ~30,000–100,000 (month 3) |
-| Sub conversion rate | 0.02–0.05% | 0.3–0.8% (month 1) → 0.8–2% (month 3) |
+```
+Download pipeline
+─────────────────────────────────────────────────────────────────
+tiktok_search.py
+  Fixed:  "virat kohli ipl"        (cricket)
+  Fixed:  "dhoni cricket"          (cricket)
+  Fixed:  "bhojpuri"               (bhojpuri)
+  Fixed:  "bhojpuri song"          (bhojpuri)
+  Fixed:  "haunted india ghost story"   (cursed)
+  Fixed:  "india paranormal mystery"    (cursed)
+       ↓ ~6 keywords × ~20 = ~120 candidates (metadata only)
+       ↓ skip already-on-disk (by postId)
+       ↓ sort by views globally → top 15 downloaded
+       ↓ tagged with discoveredVia = keyword
 
-### Subscriber projections
+DailymotionApiService
+  Same 6 niche keywords via REST API
+       ↓ dedup by postId → top 10 downloaded via yt-dlp
+       ↓ tagged with discoveredVia
 
-| Period | Before (all channels) | Now — YouTube only | Now — all platforms |
-|---|---|---|---|
-| Month 1 | 4–6 | 900–2,700 | 2,000–5,000 |
-| Month 2 | 10–20 | 4,500–18,000 | 8,000–25,000 |
-| Month 3 | 20–50 | 9,000–45,000 | 20,000–60,000 |
-| Month 6 | 50–200 | 20,000–80,000 | 50,000–150,000 |
+filterNicheMatchedCandidates()
+       ↓ drops any video not matching any niche keyword cluster
+       ↓ tagged "[fixed]" videos always pass through
 
-**Time to first YPP (1,000 subs per channel):**
-- Before: Never
-- Now: Month 2–3
+SharedPool (~25 videos)
+       ↓ pool sorted: tiktok → instagram → dailymotion, views desc
+       ↓ if pool < 3 OR niche < 1, background download triggered
+       ↓ auto-cleaned every run (files > 2 days deleted, metadata kept)
+
+Upload pipeline (3 workers run in parallel)
+─────────────────────────────────────────────────────────────────
+Worker claims niche-matched video from pool
+       ↓ isUploadedByAnyOtherWorker() — cross-worker dedup check
+       ↓ EXCLUSIVE_PLATFORMS — skip if exclusive conflict exists
+       ↓ VideoProcessor: random crop/flip/watermark → unique fingerprint
+       ↓ MetadataHumanizer: per-worker Groq persona → title + desc + hashtags + pinnedComment
+       ↓ title collision check → re-humanize with usedTitles injected if duplicate
+       ↓ isGarbageTitle() validation on input and output
+       ↓ upload to platform
+       ↓ pool.release() after success → video available to other platforms/workers
+       ↓ YouTube: set thumbnail + post pinned comment after upload
+       └─ FB ↔ Instagram exclusive per worker (never both on same Meta account)
+
+End-of-run trigger
+       ↓ if totalOk == 0 after full worker run
+       ↓ background thread fires Main.downloadViral() immediately
+```
 
 ---
+
+## Known Issues / Outstanding
+
+| Issue | Status |
+|-------|--------|
+| Facebook upload can hang 90+ min blocking entire pipeline | No fix yet — need explicit HTTP timeout for FB resumable upload |
+| Worker1 (Media Neutek) OAuth token may need re-authorization | Re-run `./run.sh` and complete browser flow |
+| TikTok bot detection on "india cricket viral" keyword | Fixed: keyword replaced with "virat kohli ipl" + "dhoni cricket" |
+| Percolator was never uploading | Fixed: pool.release() + end-of-run download trigger |
 
 ### Still to build
 
 | Item | Impact |
-|---|---|
+|------|--------|
 | Playlist auto-creation | Session time → homepage recommendations → 3–5x higher sub conversion |
-| Feedback loop (keyword → subscriber tracking) | System gets smarter every week instead of static signals |
+| Facebook upload timeout | FB uploads can hang 90+ min blocking the pipeline |
+| Feedback loop (keyword → subscriber tracking) | System gets smarter every week |
 
 ---
 
@@ -125,283 +249,105 @@ mvn clean package
 ./run.sh dashboard   # web dashboard at http://localhost:9090
 ```
 
+Dashboard runs permanently via LaunchAgent (`com.generator.dashboard.plist`) — auto-starts on login, auto-restarts on crash.
+
 ### Dashboard tabs
+
 | Tab | What it shows |
 |-----|---------------|
-| 🖥 Threads | Per-worker status, platform budget bars (green=ok, blue=full, red=fail, amber=overload), run controls |
-| ⬆ Uploads | All uploads grouped by date with thumbnails |
-| 📦 Pool | **All-time** downloaded video history — on-disk videos normal, deleted videos greyed out with "deleted" badge; `discoveredVia` label shows which keyword found each video |
-| 📜 History | Per-video cross-platform upload history with source platform icon |
-| ⚠️ Failures | Failed uploads with thumbnail, worker display name, source icon, truncated error + expand; filterable by worker and platform |
-| 📊 Platforms | Per-platform upload counts, 7-day sparkbar, worker breakdown, success rate |
-| 📡 Live | Real platform data: top videos with thumbnails, views/likes/plays from YouTube/Facebook/Instagram APIs |
-| 📈 Analytics | Inline SVG charts (cumulative views + views by date); best hour/day to post, view velocity, engagement rate, tag performance, genre breakdown, weekly trend |
-
----
-
-## Architecture
-
-```
-Download pipeline                                Upload pipeline
-────────────────────────────────────────         ──────────────────────────────────────────
-google_trends.py                                 Worker 1 → YouTube / Facebook / Instagram / Dailymotion
-  India real-time trends  (pn=IN)  ──┐          Worker 2 → YouTube / Facebook / Instagram / Dailymotion
-  Global real-time trends (pn=US)  ──┤          Worker 3 → YouTube / Facebook / Instagram / Dailymotion
-  India weekly trends               ──┤
-  Global weekly trends              ──┘
-       ↓ top 3 today + top 2 week = up to 5 trending keywords
-
-tiktok_search.py
-  Fixed:    bhojpuri           ──┐
-  Fixed:    haryanvi dance     ──┤  blended with trending keywords
-  Fixed:    india cricket      ──┤
-  Fixed:    india funny video  ──┤
-  Trending: [top daily term]   ──┤  (e.g. "FIFA", "IPL Final")
-  Trending: [top weekly term]  ──┤
-  ...up to 9 keywords total    ──┘
-       ↓ up to 9 × 20 = ~180 candidates (metadata only)
-       ↓ skip already-on-disk (by postId)
-       ↓ sort by views globally → top 20
-       ↓ yt-dlp download + thumbnail save
-       ↓ each video tagged with discoveredVia (keyword + type)
-       ↓ Groq AI humanize title/desc/tags
-       ↓ upload to all platforms per worker
-             └─ FB ↔ Instagram exclusive per worker (never both)
-```
-
-- **Download source**: TikTok keyword search via `TikTokApi` Python library + Playwright Chromium
-- **Trending signals**: `google_trends.py` blends India + Global real-time and weekly trending searches; top daily/weekly terms are injected as extra search keywords alongside fixed ones — ensures trending events (FIFA, IPL, elections) are never missed
-- **Workers**: 3 workers, each with its own accounts and upload log (no shared writes)
-- **Exclusive platforms**: same worker never uploads to both Facebook AND Instagram (Meta detects cross-posting and suppresses reach)
-- **Scheduler**: runs via macOS launchd, daily
-- **Metadata**: Groq AI humanizes titles/descriptions/hashtags to avoid exact-copy detection
-- **Thumbnails**: downloaded locally at download time (TikTok CDN URLs expire within hours); backfilled for already-on-disk videos
-- **Dedup**: per-worker upload tracker prevents re-uploading the same video; pool shows full all-time history (deleted files greyed out)
-
----
-
-## Content Sources
-
-Target demographic: **Indian male 18–30**. Content priority: Bhojpuri/Haryanvi dance, cricket, viral comedy.
-
-| Source | Status | Notes |
-|--------|--------|-------|
-| **TikTok** | ✅ ACTIVE (download) | Keyword search via `TikTokApi` + Playwright. 4 queries × 30 = 120 candidates, sorted by views, top 15 downloaded |
-| **Dailymotion** | ❌ DROPPED | HTTP 400 issues with duration filters; content quality inconsistent; replaced by TikTok |
-| **Reddit** | ❌ DROPPED | Persistent 429 rate limiting on all subreddits |
-| **Twitter/X** | ❌ BLOCKED | API search requires paid tier ($100/month). Guest token dead |
-| **Bluesky** | ❌ DROPPED | Western content; Indian content sparse |
-
-### TikTok Search Keywords
-
-**Fixed keywords** (always run):
-| Keyword | Niche |
-|---------|-------|
-| `bhojpuri` | Bhojpuri songs, stage shows, dance — massive Indian audience |
-| `haryanvi dance` | Haryanvi arkestra, Sapna Choudhary-style content |
-| `india cricket viral` | Cricket moments, celebrations — huge engagement |
-| `india funny video` | Desi comedy, viral clips |
-
-**Trending keywords** (dynamic, injected each run):
-| Source | Count | Example |
-|--------|-------|---------|
-| India real-time trends (`pn=IN`) | top 3 | "FIFA World Cup", "IPL Final" |
-| Global real-time trends (`pn=US`) | top 3 | "Champions League", "Viral Dance" |
-| India weekly trends | top 2 | "Sapna Choudhary", "Bigg Boss" |
-| Global weekly trends | top 2 | "Taylor Swift", "Copa America" |
-
-Each video is tagged with `discoveredVia` (e.g. `"bhojpuri [fixed]"` or `"FIFA World Cup [trending-today]"`) — visible in the Pool tab.
-
-### Pipeline Details
-- `google_trends.py` — fetches India + Global real-time and weekly trending searches via `pytrends`; outputs JSON `{today:[...], week:[]}`; requires `pip3 install pytrends`
-- `tiktok_search.py` — Python script using `TikTokApi` library, calls TikTok's internal search API; accepts `--keywords` and `--keyword-types` args; each result line includes `keyword` + `keywordType`
-- Requires: `pip3 install TikTokApi pytrends && python3 -m playwright install chromium`
-- No `ms_token` needed currently (anonymous sessions work)
-- Filters: max 90s duration, dedup by postId, sort by view count globally across all queries
-- Download target: top 20 videos per run (covers 3 workers × 5 videos + buffer)
-
----
-
-## Twitter/X API Credentials
-
-Stored for future use (search requires Basic tier — $100/month to activate).
-
-```
-Bearer Token:    AAAAAAAAAAAAAAAAAAAAACiN9wEAAAAAq%2BB4K5e%2FKB4m4xQu%2FiP%2FU98909s%3DGHKeLKwmoowsV4U0Fvkoqo707YUDWq4vt8mkrkSY9jIsU5yAEx
-Consumer Key:    drGwte07Q2dft6NeRQH6uaSnr
-Consumer Secret: TnGCMLp7t9jc29pJcrhwAb4XeVA1Wb3loSDJ5Ssa1NYu9tG6gM
-Access Token:    2060686094727806977-31T6Mm1jMT5KImiOySEDY48AKbIWBd
-Access Secret:   KtdkhGFvfAaSBOiOs9lWOsEpNEqyWyYPLHv5nPLn0Tfph
-```
-
-When activated, target queries: `#HaryanviSong`, `#BhojpuriSong`, `#SapnaChoudhary`, `#ItemSong`, `#DesiGirl`, `#BollywoodHot`, `#ViralIndia`, `#BJP`, `#Modi`
+| Threads | Per-worker status, platform budget bars (green=ok, blue=full, red=fail, amber=overload), run controls |
+| Uploads | All uploads grouped by date with thumbnails |
+| Pool | All-time downloaded video history — on-disk videos normal, deleted videos greyed out; `discoveredVia` label shows which keyword found each video |
+| History | Per-video cross-platform upload history with source platform icon |
+| Failures | Failed uploads with thumbnail, worker display name, source icon, truncated error + expand; filterable by worker and platform |
+| Platforms | Per-platform upload counts, 7-day sparkbar, worker breakdown, success rate |
+| Live | Real platform data: top videos with thumbnails, views/likes/plays from YouTube/Facebook/Instagram APIs |
+| Analytics | Inline SVG charts (cumulative views + views by date); best hour/day to post, view velocity, engagement rate, tag performance, genre breakdown, weekly trend |
 
 ---
 
 ## Platform Status
 
 ### YouTube — ACTIVE
-- 2 workers, each with separate Google Cloud project (independent 10K units/day quota)
-- worker1: Media Neutek (`medianeutek1`) — Shorts + regular videos
-- worker2: Lazy Ninja (`lazyninja111`) — Shorts + regular videos
-- Uploads both Shorts and regular videos
+- 3 workers, each with separate Google Cloud project (independent 10K units/day quota)
+- worker1: Media Neutek — niche: cricket — country: India — keywords: cricket, IPL, virat kohli, dhoni...
+- worker2: Lazy Ninja — niche: bhojpuri — language: Hindi (`setDefaultLanguage("hi")`)
+- worker3: Percolator — niche: cursed/haunted India
+- 1 Short + 1 Video per worker per day (reduced from 5+2 to prevent algorithm confusion on new channels)
+- All workers: `setMadeForKids(false)` — MFK kills recommendations and comments
 - **Monetization**: YouTube Partner Program (YPP) — ad revenue share
 - **Minimum to monetize**: 1,000 subscribers + 4,000 watch hours OR 10M Shorts views (90 days)
-- **CPM range**: $0.50–$4 (Shorts), $2–$8 (regular, varies by niche/geography)
-- **Payout**: monthly via AdSense, min $100 threshold
-- **Earnings**: $125–1,000/month at scale (best earner across all platforms)
+- **CPM range**: $0.50–$4 (Shorts), $2–$8 (regular)
+- **Earnings**: $125–1,000/month at scale
 
 ### Facebook — ACTIVE
 - Uploads Reels and regular videos to Facebook Pages
+- Instagram-sourced videos blocked (Content ID risk on Meta cross-posting)
 - Uses Graph API v21.0
-- **Monetization**: In-stream ads (regular videos) + Reels Play bonus
+- **Monetization**: In-stream ads + Reels Play bonus
 - **Minimum to monetize (In-stream ads)**: 10,000 page followers + 600,000 total minutes viewed in last 60 days
-- **Minimum to monetize (Reels bonus)**: Invite-only; Facebook selects accounts
-- **CPM range**: $0.50–$3 (Reels), $1–$5 (in-stream, US/EU traffic pays more)
-- **Payout**: monthly via bank transfer or PayPal, min $100 threshold
 - **Earnings**: $45–300/month at scale
 
 ### Dailymotion — ACTIVE
 - Simple REST API, no complex OAuth
-- **Monetization**: Dailymotion Partner Program (DPP) — ad revenue share on views
-- **Minimum to monetize**: Apply to DPP at any follower count; approval usually within 1–2 weeks
-- **CPM range**: $0.50–$2 (lower than YouTube, but no strict follower requirement)
-- **Payout**: monthly via PayPal or wire, min $100 threshold
+- 5 videos/day per worker × 3 workers = 15 total (watch ~12–15/day rate limit across accounts)
+- **Monetization**: Dailymotion Partner Program — ad revenue share
 - **Earnings**: $50–150/month at scale
 
-### Instagram — ACTIVE (both workers)
-- Uses local HTTP server + ngrok on port 8090 to serve video for container URL
-- ngrok kills existing process on port conflict before starting
-- worker1 (Media Neutek / `medianeutek1`): userId `17841433638931727`
-- worker2 (Lazy Ninja / `lazyninja111`): userId `17841412838320363`
-- Permalink fetched post-publish via `/{mediaId}?fields=permalink`
-- **Monetization**: Reels Play bonus (invite-only) + badges in Live
-- **Minimum to monetize**: No hard threshold, but invite only; most accounts with <100K followers earn nothing from Reels
-- **CPM range**: effectively $0 for most accounts until invited into bonus program
-- **Payout**: monthly via bank, min $25
+### Instagram — ACTIVE (worker2 only)
+- Uses local HTTP server + cloudflared tunnel on port 8090
+- Uses Facebook Page access token (NOT a separate Instagram token)
+- worker2 (Lazy Ninja): userId `17841412838320363`
+- Instagram-sourced videos blocked from instagram-reel platform (Content ID risk)
 - **Earnings**: $40–200/month at scale — low priority until account size grows
 
 ### TikTok — PENDING REVIEW
-- App submitted for review multiple times
-- Rejections fixed: website URL, branding (ShortsAI), icon, platform type (Desktop), redirect URI, domain verification
-- Current status: resubmitted, awaiting approval
-- **Monetization**: Creator Rewards Program (replaces Creator Fund in 2024)
-- **Minimum to monetize**: 10,000 followers + 100,000 views in last 30 days; account must be 18+
-- **CPM range**: $0.40–$1 per 1,000 views (Creator Rewards is ~5–8x higher than old Creator Fund)
-- **Payout**: via TikTok Wallet → bank/PayPal, min $10
-- **Earnings**: $200–800/month at scale — biggest upside if API approved
-- **Blocker**: TikTok Developer API review pending; Creator Rewards requires 10K followers first
+- App submitted for review multiple times; awaiting approval
+- **Monetization**: Creator Rewards Program (10K followers + 100K views/30d)
+- **Earnings**: $200–800/month at scale
 
 ### Snapchat — BUILT, INACTIVE
 - Service class exists (`SnapchatUploadService.java`), not wired into workers
-- **Monetization**: Snap Star Collab Studio / Story Ads revenue share — invite only
-- **Minimum to monetize**: Snap Stars program is highly selective; effectively requires 50K+ followers and Snap's invitation
-- **CPM range**: $1–$5 (inconsistent, US-heavy audience performs best)
-- **Payout**: monthly, min $100
-- **Earnings**: $30–100/month, inconsistent
-- **Status**: low priority, activate after TikTok/Instagram sorted
+- Low priority, activate after TikTok/Instagram sorted
 
 ### Rumble — BUILT, INACTIVE
 - Service class exists (`RumbleUploadService.java`)
-- No complex approval needed — easier monetization entry than YouTube
-- **Monetization**: Rumble License (they pay upfront per video) + ad revenue share
-- **Minimum to monetize**: No follower minimum for Rumble License; ad share available after approval
-- **CPM range**: $1–$10 (varies wildly; Rumble pays flat license fees for viral videos)
-- **Payout**: via PayPal, min $50
+- No follower minimum — easiest to monetize; activate anytime
 - **Earnings**: $25–100/month
-- **Status**: ready to activate, low effort
 
 ### OK.ru — BUILT, INACTIVE
-- Service class exists (`OkRuUploadService.java`)
-- Russia/CIS market (300M+ registered users, majority Russian-speaking)
-- **Monetization**: Partner Program — ad revenue share on video views
-- **Minimum to monetize**: Apply after verification; no strict public follower minimum
-- **CPM range**: $0.20–$1 (lower CPM, but CIS audience is large)
-- **Payout**: via wire transfer or Yandex Money
-- **Earnings**: $20–80/month
-- **Status**: low priority — Russian payment rails complex post-2022
-
-### Mastodon — BUILT, INACTIVE
-- Federated social network, no monetization
-- Commented out — not worth the overhead with no earnings
-
-### Bluesky — BUILT, INACTIVE (upload side)
-- Decentralized social, no monetization
-- Used as a **content source** (downloads from it), but upload is disabled
+- Russia/CIS market; complex payment rails post-2022
 
 ---
 
 ## Platforms Investigated & Rejected
 
-### Bilibili — ABANDONED
-- Second largest video platform in China, 300M+ users
-- Requires Chinese national ID (身份证) for video uploads — government regulation
-- Even with VPN + valid SMS, real-name verification blocks foreign creators
-- Only viable path: MCN partnership with a Chinese company
-- Selenium uploader exists in `generator-browser/` project — ready if MCN deal happens
-
-### TikTok (China / Douyin) — NOT POSSIBLE
-- Domestic Chinese version of TikTok
-- Strictly enforces original content — no reposts allowed
-- Requires Chinese ID
-- Monetization requires MCN + original content
-
-### WeChat / Weibo — NOT POSSIBLE
-- Chinese platforms, require Chinese ID and bank account
-- No foreign creator monetization path
-
-### Kwai (Kuaishou international) — NOT AVAILABLE IN GERMANY
-- 700M+ users, strong in Brazil/SEA/Middle East
-- App is technically downloadable in Germany but **creator monetization is not available in Europe** — their fund only operates in Brazil, Mexico, Indonesia, and parts of MENA
-- Login blocks German IPs, German phone numbers not accepted for verification
-- No public video upload API — only OpenID Connect auth library on GitHub
-- Triple dead end: no login + no phone verification + no monetization for European creators
-- Only viable if business relocates to Brazil/SEA or a local partner is used
-
-### Twitter/X — NOT WORTH IT YET
-- Requires 5M impressions/month minimum for revenue share
-- $8/month Twitter Blue subscription cost
-- At current scale earns $10–50/month — subscription eats profit
-- Revisit at month 8–9 if other platforms are performing
-
-### Josh / Moj / ShareChat — NOT BUILT
-- Indian short video platforms
-- Small payout, limited international payment support
-- Covered indirectly by targeting Indian audience via Reddit subreddits
+| Platform | Reason |
+|----------|--------|
+| **Bilibili** | Requires Chinese national ID — blocked for foreign creators |
+| **TikTok/Douyin (China)** | Strictly original content only; requires Chinese ID |
+| **WeChat / Weibo** | Chinese platforms, require Chinese ID and bank |
+| **Kwai (Kuaishou)** | Creator monetization not available in Europe; no public upload API |
+| **Twitter/X** | Requires 5M impressions/month for revenue share; not worth it until scale |
+| **Josh / Moj / ShareChat** | Indian platforms; small payout, limited international payment support |
+| **Reddit** | Persistent 429 rate limiting on all subreddits |
+| **Bluesky** | Western content; Indian content sparse |
+| **Mastodon** | No monetization |
 
 ---
 
-## Earnings Projection (per channel, all platforms active, month 10)
+## Earnings Projection (3 channels, all platforms active, month 10)
 
-| Platform | Status | CPM Range | Min to Earn | Monthly @ M6 | Monthly @ M10 | 10-Month Total | Key Blocker |
-|----------|--------|-----------|-------------|--------------|---------------|----------------|-------------|
-| **YouTube** | ACTIVE | $0.50–$8 | 1K subs + 4K hrs OR 10M Shorts views | $30–200 | $125–1,000 | $400–4,000 | YPP threshold |
-| **TikTok** | PENDING API | $0.40–$1 | 10K followers + 100K views/30d | $0 | $200–800 | $400–2,500 | API review + 10K followers |
-| **Facebook** | ACTIVE | $0.50–$5 | 10K followers + 600K min viewed/60d | $10–80 | $45–300 | $150–1,000 | 10K page followers |
-| **Instagram** | ACTIVE | $0–$2 | Invite-only Reels bonus | $0–20 | $40–200 | $100–600 | Invite only, <100K earns nothing |
-| **Dailymotion** | ACTIVE | $0.50–$2 | DPP approval (easy) | $15–60 | $50–150 | $150–500 | None (easiest to monetize) |
-| **Snapchat** | BUILT/INACTIVE | $1–$5 | Snap Stars invite | $0 | $30–100 | $80–300 | Invite only, 50K+ followers needed |
-| **Rumble** | BUILT/INACTIVE | $1–$10 | No minimum | $10–40 | $25–100 | $70–300 | None (activate anytime) |
-| **OK.ru** | BUILT/INACTIVE | $0.20–$1 | Partner approval | $5–20 | $20–80 | $50–200 | Russian payment rails |
-| **Total (active)** | — | — | — | **$55–360** | **$260–1,750** | — | |
-| **Total (all)** | — | — | — | **$65–420** | **$515–2,730** | **$1,400–9,300** | |
+| Platform | CPM Range | Monthly @ M6 | Monthly @ M10 |
+|----------|-----------|--------------|---------------|
+| YouTube | $0.50–$8 | $30–200 | $125–1,000 |
+| Facebook | $0.50–$5 | $10–80 | $45–300 |
+| Instagram | $0–$2 | $0–20 | $40–200 |
+| Dailymotion | $0.50–$2 | $15–60 | $50–150 |
+| TikTok (if approved) | $0.40–$1 | $0 | $200–800 |
+| **Total (active)** | | **$55–360** | **$260–1,750** |
 
-### CPM Notes
-- **CPM** = cost per 1,000 ad impressions (what advertisers pay). Creator receives ~45–55% of this.
-- US/EU/AU traffic pays 3–10x more than IN/SEA traffic. Our India-focused subreddits drive volume but lower CPM.
-- Shorts CPM ($0.50–$1.50) is much lower than regular video CPM ($2–$8) — but Shorts drive subscriber growth faster.
-- Rumble pays a flat **license fee** per viral video (can be $50–$500 for a single clip) on top of ad share.
-
-### Milestone Summary
-| Milestone | Target | Estimated Month |
-|-----------|--------|-----------------|
-| YouTube YPP eligible | 1K subs + 4K watch hrs | M4–M6 |
-| TikTok monetization eligible | 10K followers | M5–M8 (if API approved) |
-| Facebook In-stream ads eligible | 10K page followers + 600K min | M6–M9 |
-| Rumble revenue share active | Activate now (no minimum) | M1 |
-| Full stack earning | All active platforms monetizing | M8–M12 |
-
-Realistic landing zone: **$800–1,200/month by month 10** (2 workers, all active platforms).
+**Realistic landing zone: $1,200–1,800/month by month 10** (3 workers, all active platforms).
 
 ---
 
@@ -416,16 +362,28 @@ Copy `secrets.properties.example` to `secrets.properties` and `workers.example.j
   "workers": [
     {
       "id": "worker1",
-      "youtube": { "tokenDir": "./tokens/worker1" },
-      "facebook": { ... },
-      "dailymotion": { ... }
+      "name": "Media Neutek",
+      "niche": "cricket",
+      "youtube": { "tokenDir": "./tokens/worker1", "secretsFile": "./client_secrets.json" },
+      "facebook": { "pageId": "...", "userToken": "..." },
+      "dailymotion": { "apiKey": "...", "apiSecret": "...", "tokenFile": "./tokens/worker1/dm_token.json" }
     },
     {
       "id": "worker2",
-      "youtube": {
-        "tokenDir": "./tokens/worker2",
-        "secretsFile": "./tokens/worker2/client_secrets.json"
-      }
+      "name": "Lazy Ninja",
+      "niche": "bhojpuri",
+      "youtube": { "tokenDir": "./tokens/worker2", "secretsFile": "./tokens/worker2/client_secrets.json" },
+      "instagram": { "userId": "17841412838320363", "accessToken": "..." },
+      "facebook": { "pageId": "...", "userToken": "..." },
+      "dailymotion": { "apiKey": "...", "apiSecret": "...", "tokenFile": "./tokens/worker2/dm_token.json" }
+    },
+    {
+      "id": "worker3",
+      "name": "Percolator",
+      "niche": "cursed",
+      "youtube": { "tokenDir": "./tokens/worker3", "secretsFile": "./tokens/worker3/client_secrets.json" },
+      "facebook": { "pageId": "...", "userToken": "..." },
+      "dailymotion": { "apiKey": "...", "apiSecret": "...", "tokenFile": "./tokens/worker3/dm_token.json" }
     }
   ]
 }
@@ -435,11 +393,13 @@ Copy `secrets.properties.example` to `secrets.properties` and `workers.example.j
 
 ## Setup Required
 
-1. `client_secrets.json` — Google OAuth for worker1 YouTube
+1. `client_secrets.json` — Google OAuth for worker1 YouTube (in project root)
 2. `tokens/worker2/client_secrets.json` — separate Google Cloud project for worker2
-3. `tokens/` — YouTube OAuth tokens (auto-generated on first run per worker)
-4. `AppConfig.java` — API keys: Groq, Facebook, Dailymotion, Instagram
-5. `.env` or environment variables for sensitive credentials
+3. `tokens/worker3/client_secrets.json` — separate Google Cloud project for worker3
+4. `tokens/` — YouTube OAuth tokens (auto-generated on first run per worker via browser flow)
+5. `AppConfig.java` — API keys: Groq, Pexels
+6. `workers.json` — per-worker credentials: Facebook pageId/token, Instagram userId, Dailymotion keys
+7. `pip3 install TikTokApi && python3 -m playwright install chromium` — Python TikTok scraper deps
 
 ---
 
@@ -448,16 +408,20 @@ Copy `secrets.properties.example` to `secrets.properties` and `workers.example.j
 ```
 src/
   main/java/com/generator/
-    OrchestratorMain.java      Single-worker upload entry point
-    AccountWorker.java         Multi-worker logic
+    DashboardMain.java         Web dashboard entry point (permanent LaunchAgent)
+    OrchestratorMain.java      Upload pipeline entry point
+    AccountWorker.java         Per-worker upload logic
     Main.java                  Core download + upload pipeline
     DownloadMain.java          Download-only entry point
+    SharedPool.java            Thread-safe video pool with niche-aware counting
+    WorkerScheduler.java       Staggered multi-worker scheduler
     config/
-      AppConfig.java           All API keys and config constants
+      AppConfig.java           Niche keywords, platform limits
       WorkerConfig.java        Per-worker config model
     download/
       TikTokApiService.java    Calls tiktok_search.py, parses JSON, builds VideoPost list
-      MediaDownloadService.java  yt-dlp wrapper + local thumbnail downloader
+      DailymotionApiService.java  Dailymotion REST API download
+      MediaDownloadService.java   yt-dlp wrapper + local thumbnail downloader
     upload/
       YouTubeUploadService.java
       FacebookUploadService.java
@@ -467,27 +431,27 @@ src/
       SnapchatUploadService.java
       RumbleUploadService.java
       OkRuUploadService.java
-      MastodonUploadService.java
-      BlueskyUploadService.java
     service/
-      MetadataHumanizerService.java   Groq AI metadata rewrite
-      TrendingHashtagService.java     Google Trends IN hashtags
-      ScriptGeneratorService.java
-tiktok_search.py        TikTok keyword search (TikTokApi + Playwright); accepts --keyword-types arg
-google_trends.py        Fetches India + Global real-time + weekly trending searches via pytrends
-run.sh                  Main pipeline runner
-smart_run.sh            Scheduled runner (time + gap checks)
+      MetadataHumanizerService.java   Groq AI metadata rewrite (per-worker niche persona)
+      VideoProcessor.java             FFmpeg mutation (crop/flip/watermark) — unique fingerprint per upload
+tiktok_search.py        TikTok keyword search (TikTokApi + Playwright)
+run.sh                  Pipeline runner (download + upload + dashboard modes)
 workers.json            Multi-worker configuration
 media/
   viral-reels/          Downloaded video pool (auto-cleaned after 2 days)
-  smart_run.log         Pipeline run log
+  upload_log.json       Upload history (worker1)
+  upload_log_worker2.json
+  upload_log_worker3.json
+  dashboard.log         DashboardMain stdout/stderr
 tokens/                 OAuth tokens per worker
+~/Library/LaunchAgents/
+  com.generator.dashboard.plist   Permanent DashboardMain LaunchAgent
 ```
 
 ---
 
 ## Related Projects
 
-- **`generator-browser/`** — Selenium-based uploader for platforms with no API (Bilibili). Uses persistent Chrome profile. Run: `./run.sh bilibili <video> <title> <desc> <hashtags>`
+- **`generator-browser/`** — Selenium-based uploader for platforms with no API (Bilibili). Uses persistent Chrome profile.
 - **`media-neutek-legal/`** — Landing page for TikTok/Facebook app review (ShortsAI branding)
 - **`shorts-ui/`** — Spring Boot demo app (port 8081) for YouTube API compliance screencast

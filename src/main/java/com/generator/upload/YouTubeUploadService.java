@@ -37,7 +37,9 @@ public class YouTubeUploadService {
     );
 
     private final YouTube youtube;
-    private String defaultLanguage = null; // e.g. "hi" for Hindi/Bhojpuri uploads
+    private String  defaultLanguage = null;  // e.g. "hi" for Hindi/Bhojpuri uploads
+    private boolean madeForKids     = false;
+    private String  categoryId      = "24";  // 10=Music 17=Sports 23=Comedy 24=Entertainment
 
     public YouTubeUploadService() throws Exception { this("./tokens"); }
 
@@ -127,7 +129,7 @@ public class YouTubeUploadService {
         snippet.setTitle(title);
         snippet.setDescription(sanitizeYouTubeDescription(description + "\n\n" + hashtags));
         snippet.setTags(tags);
-        snippet.setCategoryId("27"); // Education/Entertainment
+        snippet.setCategoryId(categoryId);
         if (defaultLanguage != null) {
             snippet.setDefaultLanguage(defaultLanguage);
             snippet.setDefaultAudioLanguage(defaultLanguage);
@@ -135,7 +137,7 @@ public class YouTubeUploadService {
 
         VideoStatus status = new VideoStatus();
         status.setPrivacyStatus("public");
-        status.setSelfDeclaredMadeForKids(false);
+        status.setSelfDeclaredMadeForKids(madeForKids);
 
         Video video = new Video();
         video.setSnippet(snippet);
@@ -193,7 +195,22 @@ public class YouTubeUploadService {
         }
     }
 
+    /** Upload a custom thumbnail for an already-uploaded video. Fails silently if not permitted. */
+    public void setThumbnail(String videoId, java.nio.file.Path thumbPath) {
+        if (videoId == null || thumbPath == null || !java.nio.file.Files.exists(thumbPath)) return;
+        try {
+            com.google.api.client.http.FileContent thumbContent =
+                new com.google.api.client.http.FileContent("image/jpeg", thumbPath.toFile());
+            youtube.thumbnails().set(videoId, thumbContent).execute();
+            System.out.println("[YouTube] Thumbnail set for " + videoId);
+        } catch (Exception e) {
+            System.out.println("[YouTube] Thumbnail set failed (non-fatal): " + e.getMessage());
+        }
+    }
+
     public void setDefaultLanguage(String lang) { this.defaultLanguage = lang; }
+    public void setMadeForKids(boolean val)      { this.madeForKids = val; }
+    public void setCategoryId(String id)         { this.categoryId = id; }
 
     /** Extracts video ID from a YouTube URL (shorts or watch). */
     public static String extractVideoId(String url) {
