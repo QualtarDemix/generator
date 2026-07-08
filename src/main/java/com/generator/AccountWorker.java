@@ -165,13 +165,17 @@ public class AccountWorker implements Runnable {
             TrendingHashtagService   trending  = new TrendingHashtagService(client, mapper);
             MetadataHumanizerService humanizer = new MetadataHumanizerService(client, mapper);
 
+            java.util.Set<String> disabledPlats = new java.util.HashSet<>(config.disabledPlatforms());
+            if (!disabledPlats.isEmpty())
+                System.out.println("[" + config.id() + "] Disabled platforms: " + disabledPlats);
+
             Map<String, UploadFn> uploaders = new LinkedHashMap<>();
-            uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
-            uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
-            if (instagram   != null) uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
-            if (facebook    != null) uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
-            if (facebook    != null) uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
-            if (dailymotion != null) uploaders.put("dailymotion",    (p, t, d, h) -> dailymotion.upload(p, t, d, h));
+            if (!disabledPlats.contains("youtube-short")) uploaders.put("youtube-short",  (p, t, d, h) -> youtube.uploadShort(p, t, d, h));
+            if (!disabledPlats.contains("youtube-video"))  uploaders.put("youtube-video",  (p, t, d, h) -> youtube.uploadVideo(p, t, d, h));
+            if (instagram   != null && !disabledPlats.contains("instagram-reel"))  uploaders.put("instagram-reel", (p, t, d, h) -> instagram.uploadReel(p, t, d, h));
+            if (facebook    != null && !disabledPlats.contains("facebook-reel"))   uploaders.put("facebook-reel",  (p, t, d, h) -> facebook.uploadReel(p, t, d, h));
+            if (facebook    != null && !disabledPlats.contains("facebook-video"))  uploaders.put("facebook-video", (p, t, d, h) -> facebook.uploadVideo(p, t, d, h));
+            if (dailymotion != null && !disabledPlats.contains("dailymotion"))     uploaders.put("dailymotion",    (p, t, d, h) -> dailymotion.upload(p, t, d, h));
             // if (snapchat != null) uploaders.put("snapchat", (p, t, d, h) -> snapchat.upload(p, t, d, h));
 
             boolean forceBudget = forceNextRun.getAndSet(false) || "true".equals(System.getProperty("force.budget"));

@@ -37,7 +37,15 @@ public class DailymotionApiService {
         "sajokes",                     // Movie content farm
         "naatdawat",                   // Adult streaming (Ullu) trailers
         // Ringtone spam accounts — zero value, off-niche
-        "loveislife15dec", "sumitmunda889", "purustamyadav"
+        "loveislife15dec", "sumitmunda889", "purustamyadav",
+        // Cricket broadcast rights holders — BCCI/IPL/JioStar/JioCinema enforce aggressively.
+        // Reposting their content causes Content ID claims and YouTube copyright strikes.
+        "bcci", "ipl", "iplt20", "jiostar", "jiocinema", "jiohotstar", "hotstar",
+        "starsports", "star-sports", "starsportsindia", "cricbuzz", "espncricinfo",
+        "willowcricket", "willowtv", "skysporthd", "tensporthd", "tensports",
+        "sonyliv", "sonyten", "cricketaustralia", "ecb", "pcbofficial", "pcb",
+        "wicb", "windiescricket", "zimbabwecricket", "afghanistancricket",
+        "iccofficial", "icc-cricket", "icc"
     );
 
     // Dailymotion only works for Bhojpuri — cricket/cursed searches return news/TV serials.

@@ -16,8 +16,12 @@ public record WorkerConfig(
     FacebookWorkerConfig facebook,
     InstagramWorkerConfig instagram,
     DailymotionWorkerConfig dailymotion,
-    SnapchatWorkerConfig snapchat
+    SnapchatWorkerConfig snapchat,
+    java.util.List<String> disabledPlatforms   // platforms to skip for this worker, e.g. ["youtube-short","youtube-video"]
 ) {
+    public java.util.List<String> disabledPlatforms() {
+        return disabledPlatforms != null ? disabledPlatforms : java.util.List.of();
+    }
     /** Worker is only usable if YouTube (minimum required platform) is configured. */
     public boolean isEnabled() {
         return youtube != null && youtube.isConfigured();

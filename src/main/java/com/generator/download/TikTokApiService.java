@@ -24,11 +24,12 @@ import java.util.*;
 public class TikTokApiService {
 
     // Fixed niche keywords — one set per worker niche, strictly on-niche.
-    // "virat kohli ipl" / "dhoni cricket" are specific enough to avoid TikTok bot detection
-    // (broad "india cricket viral" was consistently bot-detected → 0 results).
+    // Cricket keywords target FAN EDITS / ANALYSIS only — NOT broadcast match footage.
+    // BCCI/JioStar/IPL aggressively Content-ID broadcast clips on YouTube → strike risk.
+    // Fan tributes, funny moments and analysis are transformative and much safer to repost.
     private static final List<String> FIXED_KEYWORDS = List.of(
-        "virat kohli ipl",          // cricket  — worker1
-        "dhoni cricket",            // cricket  — worker1
+        "virat kohli fan edit",     // cricket  — worker1 — fan tributes, safe
+        "cricket funny moments",    // cricket  — worker1 — fan compilations, safe
         "bhojpuri",                 // bhojpuri — worker2
         "bhojpuri song",            // bhojpuri — worker2
         "haunted india ghost story",// cursed   — worker3
