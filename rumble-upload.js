@@ -4,8 +4,16 @@ const os = require('os');
 const fs = require('fs');
 
 const SCREENSHOT_DIR = path.join(os.homedir(), 'Documents', 'claude');
-const EMAIL    = '[redacted]';
-const PASSWORD = '[redacted]';
+const secretsPath = path.join(__dirname, 'secrets.properties');
+const local = fs.existsSync(secretsPath) ? fs.readFileSync(secretsPath, 'utf8').split(/\r?\n/) : [];
+function credential(name) {
+    const line = local.find(entry => entry.startsWith(name + '='));
+    const value = process.env[name] ?? line?.slice(name.length + 1);
+    if (!value) throw new Error('Missing ' + name);
+    return value;
+}
+const EMAIL = credential('RUMBLE_EMAIL');
+const PASSWORD = credential('RUMBLE_PASSWORD');
 
 const VIDEO_PATH  = process.argv[2];
 const TITLE       = process.argv[3] || 'Amazing Facts';
